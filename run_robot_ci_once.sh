@@ -25,8 +25,9 @@ fi
 RKNN_CORE_MASK="${RKNN_CORE_MASK:-0}"
 AKA_STATE_LOG_INTERVAL_MS="${AKA_STATE_LOG_INTERVAL_MS:-3000}"
 ROBOT_CI_MIN_FPS="${MIN_FPS}"
+ROBOT_CI_WINDOWS="${ROBOT_CI_WINDOWS:-2}"
 export RKNN_CORE_MASK AKA_STATE_LOG_INTERVAL_MS
-export ROBOT_CI_MIN_FPS
+export ROBOT_CI_MIN_FPS ROBOT_CI_WINDOWS
 
 wait_for_usb() {
     timeout="${LEKIWI_USB_ENUM_TIMEOUT:-20}"
@@ -76,7 +77,8 @@ run_attempt() {
     app_status=0
     "${SCRIPT_DIR}/build/tennis" \
         "${MODEL_PATH}" "${FEETECH_DEV}" "${UVC_INDEX}" \
-        "${FEETECH_DEV}" lekiwi --robot-ci-once || app_status=$?
+        "${FEETECH_DEV}" lekiwi --robot-ci-once \
+        --robot-ci-windows "${ROBOT_CI_WINDOWS}" || app_status=$?
 
     # A successful flow already ends in CARRY and emits SAFE_POSE=PASS before
     # returning. On an early failure, reopen the released bus and recover to

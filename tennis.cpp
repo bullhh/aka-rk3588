@@ -467,6 +467,7 @@ static void usage(const char* prog) {
     LOGI("  Example lekiwi safe chase test: %s tennis.rknn auto 0 auto lekiwi --stop-after-chase", prog);
     LOGI("  Example bucket/place demo: %s tennis.rknn auto 0 auto lekiwi --bucket-place-demo", prog);
     LOGI("  Example robot CI flow: %s tennis.rknn auto 0 auto lekiwi --robot-ci-once", prog);
+    LOGI("  Add --robot-ci-windows N to observe N continuous 10s performance windows");
     LOGI("  %s test-uvc   [uvc_index]               -- capture one frame -> capture.jpg", prog);
     LOGI("  %s test-yolo  <model.rknn> [uvc_index]  -- detect one frame  -> result.jpg", prog);
     LOGI("  %s test-motor [uart_dev] [speed=N]       -- motor test", prog);
@@ -578,6 +579,7 @@ int main(int argc, char** argv)
     bool stop_after_chase = false;
     bool bucket_place_demo = false;
     bool robot_ci_once = false;
+    int robot_ci_windows = 2;
     const char* stop_env = getenv("LEKIWI_STOP_AFTER_CHASE");
     if (stop_env && strcmp(stop_env, "0") != 0 && strcmp(stop_env, "false") != 0)
         stop_after_chase = true;
@@ -596,6 +598,12 @@ int main(int argc, char** argv)
             bucket_place_demo = true;
         } else if (strcmp(argv[i], "--robot-ci-once") == 0) {
             robot_ci_once = true;
+        } else if (strcmp(argv[i], "--robot-ci-windows") == 0 && i + 1 < argc) {
+            robot_ci_windows = atoi(argv[++i]);
+            if (robot_ci_windows < 2 || robot_ci_windows > 100) {
+                LOGE("--robot-ci-windows must be between 2 and 100");
+                return 1;
+            }
         } else {
             LOGE("Unknown option: %s", argv[i]);
             usage(argv[0]);
@@ -879,8 +887,8 @@ int main(int argc, char** argv)
             robot_ci_perf_started = true;
             robot_ci_perf_start_pending = false;
             dup2(g_saved_stderr, STDERR_FILENO);
-            printf("[ROBOT_CI] PERF_BEGIN windows=2 duration_s=10 min_fps=%.2f\n",
-                   robot_ci_min_fps);
+            printf("[ROBOT_CI] PERF_BEGIN windows=%d duration_s=10 min_fps=%.2f\n",
+                   robot_ci_windows, robot_ci_min_fps);
             dup2(g_devnull, STDERR_FILENO);
         }
 
@@ -892,31 +900,35 @@ int main(int argc, char** argv)
             robot_ci_perf_results.push_back(perf_result);
             const size_t index = robot_ci_perf_results.size();
             dup2(g_saved_stderr, STDERR_FILENO);
-            printf("[ROBOT_CI] PERF_WINDOW index=%zu/2 elapsed_s=%.2f processed=%" PRIu64 " effective_fps=%.2f\n",
-                   index, perf_result.elapsed_s, perf_result.processed,
+            printf("[ROBOT_CI] PERF_WINDOW index=%zu/%d elapsed_s=%.2f processed=%" PRIu64 " effective_fps=%.2f\n",
+                   index, robot_ci_windows, perf_result.elapsed_s, perf_result.processed,
                    perf_result.effective_fps);
             dup2(g_devnull, STDERR_FILENO);
-            if (index == 2) {
-                const double total_s = robot_ci_perf_results[0].elapsed_s +
-                                       robot_ci_perf_results[1].elapsed_s;
-                const uint64_t total_processed = robot_ci_perf_results[0].processed +
-                                                 robot_ci_perf_results[1].processed;
+            if (index == static_cast<size_t>(robot_ci_windows)) {
+                double total_s = 0.0;
+                uint64_t total_processed = 0;
+                for (const auto& window : robot_ci_perf_results) {
+                    total_s += window.elapsed_s;
+                    total_processed += window.processed;
+                }
                 const double average_fps = total_s > 0.0
                     ? total_processed / total_s : 0.0;
                 dup2(g_saved_stderr, STDERR_FILENO);
-                printf("[ROBOT_CI] PERF_SUMMARY windows=2 elapsed_s=%.2f processed=%" PRIu64 " effective_fps=%.2f\n",
+                printf("[ROBOT_CI] PERF_SUMMARY windows=%d elapsed_s=%.2f processed=%" PRIu64 " effective_fps=%.2f\n",
+                       robot_ci_windows,
                        total_s, total_processed, average_fps);
                 dup2(g_devnull, STDERR_FILENO);
                 if (average_fps < robot_ci_min_fps) {
                     dup2(g_saved_stderr, STDERR_FILENO);
-                    printf("[ROBOT_CI] ATTEMPT_FAIL reason=performance_summary fps=%.2f threshold=%.2f windows=2\n",
-                           average_fps, robot_ci_min_fps);
+                    printf("[ROBOT_CI] ATTEMPT_FAIL reason=performance_summary fps=%.2f threshold=%.2f windows=%d\n",
+                           average_fps, robot_ci_min_fps, robot_ci_windows);
                     cleanup_and_exit();
                     return 1;
                 }
                 if (!robot_ci_ball_seen) {
                     dup2(g_saved_stderr, STDERR_FILENO);
-                    printf("[ROBOT_CI] BALL_NOT_SEEN windows=2 action=continue_simulated_flow\n");
+                    printf("[ROBOT_CI] BALL_NOT_SEEN windows=%d action=continue_simulated_flow\n",
+                           robot_ci_windows);
                     dup2(g_devnull, STDERR_FILENO);
                 }
                 robot_ci_perf_started = false;
@@ -1282,7 +1294,8 @@ int main(int argc, char** argv)
                     // gripper-close step, so all arm joints are already in the
                     // compact driving pose before CI may remove power.
                     printf("[ROBOT_CI] SAFE_POSE=PASS pose=carry source=flow\n");
-                    printf("[ROBOT_CI] ATTEMPT_PASS flow=1 perf_windows=2 ball_seen=%d ball_drive=%d bucket_drive=%d safe_stop=1\n",
+                    printf("[ROBOT_CI] ATTEMPT_PASS flow=1 perf_windows=%d ball_seen=%d ball_drive=%d bucket_drive=%d safe_stop=1\n",
+                           robot_ci_windows,
                            robot_ci_ball_seen ? 1 : 0,
                            robot_ci_ball_drive_seen ? 1 : 0,
                            robot_ci_bucket_drive_seen ? 1 : 0);
@@ -1596,7 +1609,7 @@ int main(int argc, char** argv)
                 }
 
                 const bool robot_ci_ready = robot_ci_once &&
-                    robot_ci_perf_results.size() >= 2 &&
+                    robot_ci_perf_results.size() >= static_cast<size_t>(robot_ci_windows) &&
                     robot_ci_ball_seen && robot_ci_ball_drive_seen;
                 if (robot_ci_ready && !cmd.reached) {
                     dup2(g_saved_stderr, STDERR_FILENO);
@@ -1813,7 +1826,7 @@ int main(int argc, char** argv)
                 }
 
                 const bool robot_ci_ready = robot_ci_once &&
-                    robot_ci_perf_results.size() >= 2 &&
+                    robot_ci_perf_results.size() >= static_cast<size_t>(robot_ci_windows) &&
                     robot_ci_ball_drive_seen;
                 if (robot_ci_ready) {
                     drive_ptr->standby();
