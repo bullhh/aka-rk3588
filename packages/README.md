@@ -134,3 +134,35 @@ python3 scripts/package_dual_runtime.py --runtime-dir /path/to/aka --version 97b
 
 需要升级程序时，在板卡上编译、准备真实运行库并更新对应的构建清单，再使用
 经验证的完整运行目录打包。当前本机编译结果不作为板端运行产物发布。
+
+## 一键发布到 GitHub Releases
+
+发布机器需要 Python 3、Git 和 GitHub CLI。首次使用先执行 `gh auth login` 登录，
+账号需有仓库发布权限。先提交发布脚本、说明和运行包，并推送当前分支到 `origin`。
+
+在仓库根目录预览发布内容（不访问 GitHub、不创建标签或 Release）：
+
+```bash
+python3 scripts/release_dual_runtime.py v0.1.0 --dry-run
+```
+
+确认后执行一键发布，版本号按实际版本填写：
+
+```bash
+python3 scripts/release_dual_runtime.py v0.1.0
+```
+
+脚本校验归档 SHA256，确认工作树干净且远端当前分支与本地提交一致，自动生成英文
+标题和说明，上传现有 `.tar.xz` 与 `.sha256`，完成后输出发布链接。它先创建草稿，
+附件上传成功后再公开发布；添加 `--draft` 可只创建草稿。
+
+发布目标固定为当前提交，不会误用默认分支。已有同名 Release 或指向其他提交的
+同名标签会被拒绝；上传失败时可能保留草稿，需到 Releases 页面检查后再处理。
+脚本不会自动提交、推送、重新编译或重新打包。
+
+`packages/` 中只有一个运行包时自动选择；多个版本并存时明确指定：
+
+```bash
+python3 scripts/release_dual_runtime.py v0.1.0 \
+  --package packages/aka-rk3588-dual-aarch64-97b84e6.tar.xz
+```
