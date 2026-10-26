@@ -24,6 +24,12 @@ Feetech 总线：/dev/ttyACM0
 docs/lekiwi_user_manual.md
 ```
 
+## 直接使用单客户机运行包
+
+`tripod` 分支提供板端编译的单客户机 AArch64 成品，包含程序、实际运行库、模型、
+参考配置与免编译启动入口，适用于原生 Linux 和 AxVisor 的 StarryOS 单客户机。
+下载、安装、测试和一键发布方式见[单客户机运行包说明](packages/README.md)。
+
 ## 编译
 
 在 Orange Pi 上执行：
