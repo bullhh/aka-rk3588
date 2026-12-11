@@ -147,20 +147,26 @@ aka run
 aka status
 ```
 
-状态为 running 且完成启动准备后，在 StarryOS 控制台执行：
+看到 ZEPHYR_IVSHMEM_READY peer=0 后，在 StarryOS 控制台执行：
 
 ```bash
 cd /opt/aka
 ./run_dual_pick.sh
 ```
 
-该命令会启动真实机器人控制。配置通信成功时可看到 ROBOT_CONFIG_APPLIED 和
-AXIVC_BIDIRECTIONAL_PASS，随后持续输出识别状态。按 Ctrl+C 结束感知；Zephyr
-按现有输入看门狗机制停止底盘。控制应用及系统退出仍按现有场景说明操作。
+配置通信成功时可看到 ROBOT_CONFIG_APPLIED 和 IVSHMEM_BIDIRECTIONAL_PASS，
+随后持续输出识别状态。按 Ctrl+C 结束感知。
+
+在运行目录中选择 Demo 或短 CI。机械动作前架空车轮并留出机械臂活动范围。
+Demo 需要摄像头识别网球，短 CI 使用兼容 V2 协议的 Zephyr 控制端。
+
+```bash
+./run_dual_pick_demo_once.sh
+./run_dual_pick_ci_once.sh --pick-park --min-fps 28
+```
 
 可在本目录执行 sha256sum -c SHA256SUMS 校验不可变文件；config/ 不纳入此校验。
-本包不包含 Zephyr 镜像或 axvisor.ko。Linux 感知客户机需使用原有内核提供的匹配
-模块；Zephyr 镜像需已经内置协议兼容的 AKA 控制程序。
+使用现有的 AxVisor、StarryOS 和 Zephyr 环境。Linux 感知客户机使用其内核提供的匹配模块。
 """.encode()
 
 
@@ -180,6 +186,7 @@ def package(args):
         "recompiled": False,
         "aka": original["aka"],
         "ivc_sdk": original.get("ivc_sdk"),
+        "transport": original.get("transport"),
         "source_manifest_sha256": sha256(payload["package-manifest.json"][0]),
         "system_libraries": system_libraries,
         "entrypoint": "./run_dual_pick.sh",

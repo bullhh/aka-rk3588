@@ -54,9 +54,9 @@ def release_notes(tag, repo, path, digest, metadata):
 Includes the perception program, RKNN/UVC/USB/JPEG/udev libraries, model, reference configuration and launch scripts. No compilation is needed for installation.
 
 - AKA source: `{source}`
-- Guest transport: IVSHMEM. The complete Demo and the pickup-and-park flow use the firmware and configuration pairs documented with the guest images.
+- Guest transport: IVSHMEM. Use the existing compatible Zephyr controller for the complete Demo and the V2-compatible controller for pickup-and-park.
 - Install inside the perception guest at `/opt/aka`. Preserve the robot's existing `config/` when upgrading.
-- The shared Jammy guest disk, StarryOS kernel, compatible Zephyr firmware and boot configurations are separate assets in this release.
+- Install the runtime in the existing AxVisor StarryOS + Zephyr setup.
 - [Installation and usage]({instructions})
 
 Download `{path.name}` and `{path.name}.sha256`, then verify:

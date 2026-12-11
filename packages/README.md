@@ -11,13 +11,13 @@ tar -xJf aka-rk3588-dual-aarch64-0.2.0.tar.xz
 cd aka
 sha256sum -c SHA256SUMS
 ```
-公共板端镜像见双机 Release。StarryOS 目录为 `/home/orangepi/robot_test/single` 和
+60 的验收目录为 `/home/orangepi/robot_test/single` 和
 `/home/orangepi/robot_test/dual`。两种短 CI 共用上一级
 `config/lekiwi_pick_park_config.txt`。独立解压的运行包可放在 `/opt/aka`，
 此时短 CI 读取包内 `config/lekiwi_pick_park_config.txt`。已有设备更新时保留本机标定和 Demo 抓放参数。
 
-配套镜像附件提供共享 Jammy 根盘和 StarryOS、Zephyr 启动文件。
-完整 Demo 选用板上验收时的 Zephyr，短 CI 选用附带的 V2 Zephyr。
+使用已有的 AxVisor、StarryOS 和 Zephyr 启动环境。
+完整 Demo 选用板上验收时的 Zephyr，短 CI 选用兼容 V2 协议的 Zephyr。
 
 ## 双机运行
 
@@ -26,7 +26,6 @@ sha256sum -c SHA256SUMS
 运行机械动作前架空三轮、留出机械臂活动范围。Demo 需要摄像头识别到网球。
 
 ```sh
-cd /home/orangepi/robot_test/dual
 ./run_dual_pick_demo_once.sh
 ```
 
