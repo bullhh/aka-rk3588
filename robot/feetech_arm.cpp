@@ -3,6 +3,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <fstream>
 #include <sstream>
 #include <stdio.h>
 #include <time.h>
@@ -10,6 +11,11 @@
 #include <vector>
 
 namespace {
+const std::array<const char*, 5> kParkJointNames = {{
+    "arm_shoulder_pan", "arm_shoulder_lift", "arm_elbow_flex",
+    "arm_wrist_flex", "arm_wrist_roll",
+}};
+
 double monotonic_ms() {
     struct timespec ts{};
     clock_gettime(CLOCK_MONOTONIC, &ts);
@@ -579,6 +585,122 @@ bool FeetechArm::run_pose(const std::string& name, int settle_ms) {
         return false;
     }
     return move_raw_pose_slow(*pose, settle_ms);
+}
+
+bool CiParkPose::load(const std::string& path, std::string& error) {
+    std::ifstream file(path);
+    if (!file) {
+        error = "could not read " + path;
+        return false;
+    }
+    std::map<std::string, int> values;
+    for (std::string line; std::getline(file, line);) {
+        const size_t comment = line.find('#');
+        if (comment != std::string::npos) line.resize(comment);
+        const size_t eq = line.find('=');
+        if (eq == std::string::npos) continue;
+        std::istringstream key_stream(line.substr(0, eq));
+        std::string key;
+        key_stream >> key;
+        if (key.compare(0, 10, "ci_park_id") != 0) continue;
+        std::istringstream value_stream(line.substr(eq + 1));
+        int value = 0;
+        char extra = 0;
+        if (key_stream >> extra || !(value_stream >> value) ||
+            value_stream >> extra || value < 0 || value > 4095 ||
+            !values.emplace(key, value).second) {
+            error = "invalid CI park setting " + key;
+            return false;
+        }
+    }
+    LekiwiCalibration calibration;
+    if (!calibration.load("config/lekiwi_calibration.json")) {
+        error = calibration.last_error();
+        return false;
+    }
+    for (size_t i = 0; i < target.size(); ++i) {
+        const std::string key = "ci_park_id" + std::to_string(i + 1);
+        const auto goal = values.find(key + "_raw");
+        const auto margin = values.find(key + "_tolerance_raw");
+        const JointCalibration* joint = calibration.get(kParkJointNames[i]);
+        if (!joint || joint->id != static_cast<int>(i + 1) ||
+            goal == values.end() || values.count(key + "_deg") ||
+            goal->second < joint->range_min || goal->second > joint->range_max) {
+            error = key + "_raw missing or outside calibrated axis range";
+            return false;
+        }
+        target[i] = goal->second;
+        tolerance[i] = margin == values.end() ? 220 : margin->second;
+        if (tolerance[i] == 0) {
+            error = key + "_tolerance_raw must be positive";
+            return false;
+        }
+    }
+    return true;
+}
+
+bool FeetechArm::move_ci_park(const CiParkPose& pose,
+                             const std::function<bool()>& cancelled) {
+    constexpr int trajectory_ms = 2200;
+    constexpr int timeout_ms = 2500;
+    constexpr int stable_samples = 3;
+    std::array<int, 5> start{}, measured{};
+    const auto read = [&](std::array<int, 5>& positions) {
+        for (size_t i = 0; i < positions.size(); ++i) {
+            const int id = static_cast<int>(i + 1);
+            if (cancelled() ||
+                !bus_.read_u16(id, feetech::reg::PRESENT_POSITION, positions[i], true)) {
+                last_error_ = "CI park read id=" + std::to_string(id) + ": " + bus_.last_error();
+                return false;
+            }
+        }
+        return true;
+    };
+    if (!read(start)) return false;
+    const double started_ms = monotonic_ms();
+    double tick_ms = started_ms;
+    int overrun_warnings = 0;
+    int stable = 0;
+    bool goal_sent = false;
+    while (!cancelled()) {
+        pace_slow_move(tick_ms, overrun_warnings);
+        const double elapsed_ms = monotonic_ms() - started_ms;
+        if (cancelled() || elapsed_ms >= timeout_ms) break;
+        if (!goal_sent) {
+            const double t = std::min(1.0, elapsed_ms / trajectory_ms);
+            const double progress = t * t * (3.0 - 2.0 * t);
+            std::vector<std::pair<int, int>> goals;
+            for (size_t i = 0; i < start.size(); ++i) {
+                const auto* joint = calibration_.get(kParkJointNames[i]);
+                const int raw = std::lround(start[i] + progress * (pose.target[i] - start[i]));
+                goals.emplace_back(joint->id, std::max(joint->range_min, std::min(joint->range_max, raw)));
+            }
+            if (!bus_.sync_write_u16(feetech::reg::GOAL_POSITION, goals, true)) {
+                last_error_ = "CI park write: " + bus_.last_error();
+                return false;
+            }
+            goal_sent = t >= 1.0;
+        }
+        if (!goal_sent) continue;
+        if (!read(measured)) return false;
+        if (monotonic_ms() - started_ms >= timeout_ms) break;
+        bool in_range = true;
+        for (size_t i = 0; i < measured.size(); ++i) {
+            if (std::abs(measured[i] - pose.target[i]) <= pose.tolerance[i]) continue;
+            printf("[ROBOT_CI] CI_PARK_OUTSIDE id=%zu goal=%d actual=%d tolerance=%d\n",
+                   i + 1, pose.target[i], measured[i], pose.tolerance[i]);
+            in_range = false;
+        }
+        stable = in_range ? stable + 1 : 0;
+        if (stable == stable_samples) {
+            printf("[ROBOT_CI] CI_PARK_PASS elapsed_ms=%.0f samples=%d actual=%d,%d,%d,%d,%d\n",
+                   monotonic_ms() - started_ms, stable,
+                   measured[0], measured[1], measured[2], measured[3], measured[4]);
+            return true;
+        }
+    }
+    last_error_ = cancelled() ? "CI park interrupted" : "CI park timeout";
+    return false;
 }
 
 bool FeetechArm::grab_pos() {

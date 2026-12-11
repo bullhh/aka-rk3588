@@ -1,0 +1,24 @@
+# 单客户机模拟 CI。夹取与运动档位同步自已验证的双客户机 CI 短流程。
+grab_id1_deg = -18.0
+grab_id2_deg = 37.7
+grab_id3_deg = 20.0
+grab_id4_deg = 40.0
+grab_id5_deg = 0.0
+grab_forward_offset_cm = -8.0
+grab_lateral_offset_cm = -0.5
+grab_height_offset_cm = 7.5
+grab_pitch_offset_deg = -13.0
+gripper_open_delta_deg = 60.0
+gripper_close_delta_deg = -60.0
+motion_speed_level = 3
+ball_stop_size_px = 155
+ball_stop_tolerance_px = 5
+ball_center_tolerance_px = 30
+ball_stable_frames = 2
+
+# Real 单客户机收臂目标，使用本机标定下的逻辑角度。
+carry_id1_deg = -11.3
+carry_id2_deg = -18.3
+carry_id3_deg = -45.0
+carry_id4_deg = 51.8
+carry_id5_deg = 0.1

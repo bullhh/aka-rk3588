@@ -49,13 +49,15 @@ def inspect_package(path):
 def release_notes(tag, repo, path, digest, metadata):
     source = metadata["aka"]["commit"]
     instructions = f"https://github.com/{repo}/blob/{quote(tag, safe='')}/packages/README.md"
-    return f"""Board-built AArch64 robot runtime for the AxVisor StarryOS single-guest scenario and native Linux.
+    return f"""AArch64 robot runtime exported from the accepted BallPick-Robot-Real StarryOS single-guest deployment.
 
 Includes the perception program, RKNN/UVC/USB/JPEG/udev libraries, model, reference configuration and launch scripts. No compilation is needed for installation.
 
 - AKA source: `{source}`
 - Install inside the perception guest at `/opt/aka`. Preserve the robot's existing `config/` when upgrading.
-- Requires the matching RK3588 system environment, UVC camera and Feetech USB controller (1a86:55d3). Linux USB access requires root or suitable permissions. Operating system images are not included.
+- Includes separate Demo, full CI and pickup-and-park launchers.
+- Requires the matching RK3588 system environment, UVC camera and Feetech USB controller (1a86:55d3).
+- The shared StarryOS guest disk and boot configuration are available in the companion [dual-guest release](https://github.com/{repo}/releases/tag/{quote(tag.removeprefix("single-"), safe='')}).
 - [Installation and usage]({instructions})
 
 Download `{path.name}` and `{path.name}.sha256`, then verify:

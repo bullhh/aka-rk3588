@@ -34,6 +34,9 @@ SYSTEM_LIBRARIES = {
     "libc.so.6", "libm.so.6", "libpthread.so.0", "libdl.so.2",
     "librt.so.1", "libstdc++.so.6", "libgcc_s.so.1", "ld-linux-aarch64.so.1",
 }
+DEMO_LAUNCHER = "run_single_pick_demo_once.sh"
+PICK_OFFSETS = "config/lekiwi_pick_once_offsets.txt"
+CI_PICK_CONFIG = "config/lekiwi_pick_ci_config.txt"
 
 
 def sha256(data):
@@ -96,7 +99,7 @@ def collect_runtime(root):
     payload = {}
     for name, expected in sorted(hashes.items()):
         if (PurePosixPath(name).parts[0] not in {"bin", "lib", "models", "config", "licenses"}
-                and name not in {"run_single_pick.sh", "run_single_pick_ci_once.sh", "run_single_vision_once.sh"}):
+                and name not in REQUIRED and name != DEMO_LAUNCHER):
             raise ValueError(f"unexpected file in runtime manifest: {name}")
         path = source_file(root, name)
         data = path.read_bytes()
@@ -129,10 +132,46 @@ def add_member(archive, name, data, mode):
     archive.addfile(member, io.BytesIO(data))
 
 
-def runtime_readme(version):
+def runtime_readme(version, includes_demo, includes_pick_offsets, includes_ci_pick_config):
+    demo = ""
+    if includes_demo:
+        demo = """架空车轮并将网球放在摄像头视野内，运行一次完整演示：
+
+```bash
+./run_single_pick_demo_once.sh
+```
+
+演示要求实际识球，抓放阶段使用模拟条件。首轮执行失败且恢复到 CARRY 后重试一次。
+
+"""
+    pick_offsets = ""
+    if includes_ci_pick_config:
+        pick_offsets = """完整 CI 读取 config/lekiwi_pick_ci_config.txt，演示使用本机抓取配置。
+短 CI 优先读取单双客户机共用的 ../config/lekiwi_pick_park_config.txt，独立安装时读取本目录的 config/lekiwi_pick_park_config.txt。
+短流程在模拟夹取和收臂后停车退出。姿态检查不驱动电机：
+
+```bash
+./run_single_pick_ci_once.sh --pick-park 28.0
+LD_LIBRARY_PATH="$PWD/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" \
+  ./bin/tennis test-new-arm auto config-check --pick-park config/lekiwi_pick_park_config.txt
+```
+
+"""
+    elif includes_pick_offsets:
+        pick_offsets = """单轮演示和单轮 CI 读取 config/lekiwi_pick_once_offsets.txt，将三项夹取
+偏移叠加到本机原抓球配置上。可先检查抓取轨迹范围，检查过程不驱动电机：
+
+```bash
+LD_LIBRARY_PATH="$PWD/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" \
+  ./bin/tennis test-new-arm auto config-check config/lekiwi_pick_once_offsets.txt
+```
+
+调整偏移后，重新启动单轮测试生效。
+
+"""
     return f"""# AKA 单客户机运行包 {version}
 
-包含板端编译的 bin/tennis、实际运行库、模型、参考配置与免编译启动脚本。
+包含 AArch64 bin/tennis、实际运行库、模型、参考配置与免编译启动脚本。
 适用于 RK3588 上的配套 StarryOS 或 Linux；相机为 UVC，电机通过 Feetech
 USB 控制板（1a86:55d3）连接。Linux 下需 root 或相应 USB 设备权限。
 
@@ -150,13 +189,13 @@ sha256sum -c SHA256SUMS
 视觉检查仅使用相机/NPU。run_single_pick.sh 会驱动底盘和机械臂，运行前确认
 车轮架空或现场活动区域安全。Ctrl+C 停止程序。
 
-架空有限功能检查（两窗均需达到指定 FPS；可能包含模拟抓取，不是地面入桶验收）：
+{demo}架空有限功能检查（统计两段推理窗口的综合帧率，执行模拟夹放）：
 
 ```bash
 ./run_single_pick_ci_once.sh 28.0
 ```
 
-Linux 下使用 sudo 运行需要访问 USB 的命令。发布来源和构建信息见
+{pick_offsets}Linux 下使用 sudo 运行需要访问 USB 的命令。发布来源和构建信息见
 package-manifest.json 与 runtime-package.json；配置可修改，不纳入 SHA256SUMS。
 系统需提供兼容的 AArch64 基础运行时，本包不包含操作系统内核。
 """.encode()
@@ -169,7 +208,10 @@ def package(args):
         raise ValueError("version may only contain letters, digits, dots, underscores and hyphens")
     root = args.runtime_dir.resolve()
     payload, original, system_libraries = collect_runtime(root)
-    payload["README.md"] = (runtime_readme(args.version), 0o644)
+    payload["README.md"] = (
+        runtime_readme(args.version, DEMO_LAUNCHER in payload, PICK_OFFSETS in payload,
+                       CI_PICK_CONFIG in payload), 0o644,
+    )
     metadata = {
         "schema_version": 1,
         "package": "aka-rk3588-single-aarch64",

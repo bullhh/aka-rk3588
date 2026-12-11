@@ -77,7 +77,8 @@ struct LeKiwiPickConfig {
     float lift_y = 0.2000f;
     float wrist_lift_pitch = -20.0f;
 
-    bool load(const std::string& path = "config/lekiwi_pick_config.txt");
+    bool load(const std::string& path = "config/lekiwi_pick_config.txt",
+              bool offsets_only = false);
     bool save(const std::string& path = "config/lekiwi_pick_config.txt") const;
     bool validate(std::string& error) const;
     void apply_motion_profile();
@@ -99,6 +100,7 @@ public:
     };
 
     explicit LeKiwiMoveController(int frame_width = 640, int frame_height = 480);
+    LeKiwiMoveController(int frame_width, int frame_height, const LeKiwiPickConfig& config);
 
     Command update_ball(const std::vector<detection>& detections);
     Command update_bucket(bool visible, int cx, int box_w, int box_h);
@@ -154,8 +156,8 @@ public:
     explicit LeKiwiArmController(FeetechArm& arm);
 
     bool begin_pick();
-    bool begin_pick(const LeKiwiPickConfig& config);
-    bool begin_put();
+    bool begin_pick(const LeKiwiPickConfig& config, bool park_after_pick = false);
+    bool begin_put(const LeKiwiPickConfig* config = nullptr);
     bool begin_stage(const std::string& stage);
     bool tick();
     bool active() const { return active_; }
@@ -188,7 +190,7 @@ private:
         float c = 0.0f;
     };
 
-    static std::vector<Step> pick_sequence(const LeKiwiPickConfig& config);
+    static std::vector<Step> pick_sequence(const LeKiwiPickConfig& config, bool park_after_pick);
     static std::vector<Step> put_sequence(const LeKiwiPickConfig& config);
     bool build_named_pose(const std::string& name,
                           std::map<std::string, float>& pose,

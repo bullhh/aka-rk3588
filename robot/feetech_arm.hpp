@@ -1,6 +1,8 @@
 #ifndef ROBOT_FEETECH_ARM_HPP
 #define ROBOT_FEETECH_ARM_HPP
 
+#include <array>
+#include <functional>
 #include <map>
 #include <string>
 #include <vector>
@@ -8,6 +10,12 @@
 #include "feetech/feetech_bus.hpp"
 #include "robot/lekiwi_calibration.hpp"
 #include "robot/lekiwi_arm_poses.hpp"
+
+struct CiParkPose {
+    std::array<int, 5> target{};
+    std::array<int, 5> tolerance{};
+    bool load(const std::string& path, std::string& error);
+};
 
 class FeetechArm {
 public:
@@ -29,6 +37,7 @@ public:
     bool write_degrees(const std::map<std::string, float>& pose, int settle_ms = 0);
     bool verify_goal_delivery(const std::map<std::string, float>& pose);
     bool move_degrees_slow(const std::map<std::string, float>& pose, int settle_ms = 0);
+    bool move_ci_park(const CiParkPose& pose, const std::function<bool()>& cancelled);
     bool grab_pos();
     bool grab();
     bool release();

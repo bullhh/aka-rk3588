@@ -1,0 +1,5 @@
+# 单客户机单轮演示和 CI 的夹取偏移，叠加在本机原有抓球配置之上。
+# 前伸为负时靠近车身，升降以厘米计，手腕俯仰以度计。
+grab_forward_offset_cm = -8.0
+grab_height_offset_cm = 7.5
+grab_pitch_offset_deg = -13.0

@@ -322,7 +322,7 @@ static bool validate_place_target(const LeKiwiPickConfig& config,
 }
 } // namespace
 
-bool LeKiwiPickConfig::load(const std::string& path) {
+bool LeKiwiPickConfig::load(const std::string& path, bool offsets_only) {
     std::ifstream ifs(path);
     if (!ifs.is_open()) return false;
 
@@ -336,35 +336,44 @@ bool LeKiwiPickConfig::load(const std::string& path) {
     float legacy_pitch = 80.0f;
     bool has_legacy_grab = false;
 
+    auto trim = [](std::string s) {
+        const char* ws = " \t\r\n";
+        size_t b = s.find_first_not_of(ws);
+        if (b == std::string::npos) return std::string();
+        size_t e = s.find_last_not_of(ws);
+        return s.substr(b, e - b + 1);
+    };
+    bool loaded_offset = false;
     std::string line;
     while (std::getline(ifs, line)) {
         size_t comment = line.find('#');
         if (comment != std::string::npos) line.erase(comment);
         size_t eq = line.find('=');
-        if (eq == std::string::npos) continue;
-        std::string key = line.substr(0, eq);
-        std::string value = line.substr(eq + 1);
-        auto trim = [](std::string s) {
-            const char* ws = " \t\r\n";
-            size_t b = s.find_first_not_of(ws);
-            if (b == std::string::npos) return std::string();
-            size_t e = s.find_last_not_of(ws);
-            return s.substr(b, e - b + 1);
-        };
-        key = trim(key);
-        value = trim(value);
-        if (key.empty() || value.empty()) continue;
-        float v = std::strtof(value.c_str(), nullptr);
+        if (eq == std::string::npos) {
+            if (offsets_only && !trim(line).empty()) return false;
+            continue;
+        }
+        const std::string key = trim(line.substr(0, eq));
+        const std::string value = trim(line.substr(eq + 1));
+        if (key.empty() || value.empty()) {
+            if (offsets_only) return false;
+            continue;
+        }
+        char* end = nullptr;
+        const float v = std::strtof(value.c_str(), offsets_only ? &end : nullptr);
+        if (offsets_only && (end == value.c_str() || *end != '\0' || !std::isfinite(v)))
+            return false;
 
-        if      (key == "grab_id1_deg") { grab_id1_deg = v; has_new_grab_pose = true; }
+        if      (key == "grab_forward_offset_cm") grab_forward_offset_cm = v;
+        else if (key == "grab_height_offset_cm") grab_height_offset_cm = v;
+        else if (key == "grab_pitch_offset_deg") grab_pitch_offset_deg = v;
+        else if (offsets_only) return false;
+        else if (key == "grab_id1_deg") { grab_id1_deg = v; has_new_grab_pose = true; }
         else if (key == "grab_id2_deg") { grab_id2_deg = v; has_new_grab_pose = true; }
         else if (key == "grab_id3_deg") { grab_id3_deg = v; has_new_grab_pose = true; }
         else if (key == "grab_id4_deg") { grab_id4_deg = v; has_new_grab_pose = true; }
         else if (key == "grab_id5_deg") { grab_id5_deg = v; has_new_grab_pose = true; }
-        else if (key == "grab_forward_offset_cm") grab_forward_offset_cm = v;
         else if (key == "grab_lateral_offset_cm") grab_lateral_offset_cm = v;
-        else if (key == "grab_height_offset_cm") grab_height_offset_cm = v;
-        else if (key == "grab_pitch_offset_deg") grab_pitch_offset_deg = v;
         else if (key == "carry_id1_deg") carry_id1_deg = v;
         else if (key == "carry_id2_deg") carry_id2_deg = v;
         else if (key == "carry_id3_deg") carry_id3_deg = v;
@@ -436,7 +445,10 @@ bool LeKiwiPickConfig::load(const std::string& path) {
         else if (key == "ball_size_tolerance") ball_stop_tolerance_px = std::max(0, (int)v);
         else if (key == "ball_center_tolerance") ball_center_tolerance_px = std::max(0, (int)v);
         else if (key == "stable_frames") ball_stable_frames = std::max(1, (int)v);
+        loaded_offset = offsets_only;
     }
+
+    if (offsets_only) return loaded_offset;
 
     if (!has_new_grab_pose && has_legacy_grab) {
         solve_inverse_kinematics(legacy_grab_x, legacy_grab_y,
@@ -618,6 +630,12 @@ bool LeKiwiPickConfig::validate(std::string& error) const {
 
 LeKiwiMoveController::LeKiwiMoveController(int frame_width, int frame_height) {
     config_.load();
+    update_geometry(frame_width, frame_height);
+}
+
+LeKiwiMoveController::LeKiwiMoveController(int frame_width, int frame_height,
+                                          const LeKiwiPickConfig& config)
+    : config_(config) {
     update_geometry(frame_width, frame_height);
 }
 
@@ -881,7 +899,7 @@ LeKiwiArmController::LeKiwiArmController(FeetechArm& arm) : arm_(arm) {
 }
 
 std::vector<LeKiwiArmController::Step> LeKiwiArmController::pick_sequence(
-    const LeKiwiPickConfig& config) {
+    const LeKiwiPickConfig& config, bool park_after_pick) {
     const ResolvedGrabTarget target = resolve_grab_target(config);
     fprintf(stderr,
             "[LeKiwiArmController] grab ids=(%.1f,%.1f,%.1f,%.1f,%.1f) "
@@ -902,8 +920,10 @@ std::vector<LeKiwiArmController::Step> LeKiwiArmController::pick_sequence(
         {Kind::JOINT_DELTA, "arm_gripper", config.gripper_close_delta_deg, 0.0f},
         {Kind::GAP, "", (float)config.pick_settle_ms, 0.0f},
         {Kind::MOVE_TO, "clear", target.x, target.pre_y, target.pre_wrist},
-        {Kind::SMOOTH_POSE, "carry", 30.0f, (float)config.carry_settle_ms},
     };
+    if (!park_after_pick) {
+        seq.push_back({Kind::SMOOTH_POSE, "carry", 30.0f, (float)config.carry_settle_ms});
+    }
     return seq;
 }
 
@@ -1020,7 +1040,7 @@ bool LeKiwiArmController::begin_pick() {
     return begin_pick(config);
 }
 
-bool LeKiwiArmController::begin_pick(const LeKiwiPickConfig& config) {
+bool LeKiwiArmController::begin_pick(const LeKiwiPickConfig& config, bool park_after_pick) {
     config_ = config;
     reset();
     config_ = config;
@@ -1028,13 +1048,14 @@ bool LeKiwiArmController::begin_pick(const LeKiwiPickConfig& config) {
     if (!config_.validate(validation_error)) {
         return fail("invalid pick config: " + validation_error);
     }
-    sequence_ = pick_sequence(config_);
+    sequence_ = pick_sequence(config_, park_after_pick);
     active_ = true;
     return load_current_positions();
 }
 
-bool LeKiwiArmController::begin_put() {
+bool LeKiwiArmController::begin_put(const LeKiwiPickConfig* config) {
     reset();
+    if (config) config_ = *config;
     std::string validation_error;
     if (!config_.validate(validation_error)) {
         return fail("invalid place config: " + validation_error);

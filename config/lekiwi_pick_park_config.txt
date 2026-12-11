@@ -1,0 +1,27 @@
+# 单双客户机短 CI 共用配置。
+# 基础夹取姿态、偏移和三档轮速对应本板的模拟夹取验证。
+grab_id1_deg = -18.0
+grab_id2_deg = 37.7
+grab_id3_deg = 20.0
+grab_id4_deg = 40.0
+grab_id5_deg = 0.0
+grab_forward_offset_cm = -8.0
+grab_lateral_offset_cm = -0.5
+grab_height_offset_cm = 7.5
+grab_pitch_offset_deg = -13.0
+gripper_open_delta_deg = 60.0
+gripper_close_delta_deg = -60.0
+motion_speed_level = 3
+ball_stop_size_px = 155
+ball_stop_tolerance_px = 5
+ball_center_tolerance_px = 30
+ball_stable_frames = 2
+
+# 收臂目标以已验证端点为基准，按实机确认承托位置和容差。
+ci_park_id1_raw = 1977
+ci_park_id2_raw = 854
+ci_park_id3_raw = 3038
+ci_park_id4_raw = 2859
+ci_park_id5_raw = 2049
+ci_park_id2_tolerance_raw = 80
+ci_park_id3_tolerance_raw = 80

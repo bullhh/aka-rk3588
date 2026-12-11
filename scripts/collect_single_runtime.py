@@ -44,8 +44,12 @@ def collect(args):
         "models/tennis.rknn": source / "models/tennis.rknn",
         "config/lekiwi_calibration.json": source / "config/lekiwi_calibration.json",
         "config/lekiwi_pick_config.txt": source / "config/lekiwi_pick_config.txt",
+        "config/lekiwi_pick_once_offsets.txt": source / "config/lekiwi_pick_once_offsets.txt",
+        "config/lekiwi_pick_ci_config.txt": source / "config/lekiwi_pick_ci_config.txt",
+        "config/lekiwi_pick_park_config.txt": source / "config/lekiwi_pick_park_config.txt",
     }
-    for name in ("run_single_pick.sh", "run_single_pick_ci_once.sh", "run_single_vision_once.sh"):
+    for name in ("run_single_pick.sh", "run_single_pick_ci_once.sh",
+                 "run_single_pick_demo_once.sh", "run_single_vision_once.sh"):
         files[name] = source / name
     for name in sorted(LIBRARIES):
         files["lib/" + name] = Path(resolved[name])

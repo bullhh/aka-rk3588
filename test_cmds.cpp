@@ -9,7 +9,7 @@
 #include <algorithm>
 #include <vector>
 
-#include <math.h>
+#include <cmath>
 #include <dirent.h>
 #include <sys/types.h>
 #include <sys/stat.h>
@@ -1098,8 +1098,11 @@ int cmd_test_new_arm(const char* uart_dev, int argc, char** argv)
 
     auto print_usage = []() {
         printf("Usage:\n");
-        printf("  tennis test-new-arm [dev] calibrate|calib-check|config-check|motion-check|pos|grab|ik-pick|ik-put|release|release-pos|show|torque-off\n");
+        printf("  tennis test-new-arm [dev] calibrate|calib-check|motion-check|pos|grab|ik-pick|ik-put|release|release-pos|show|torque-off\n");
         printf("  tennis test-new-arm [dev] task home|carry|place-approach|place-release|place-cycle\n");
+        printf("  tennis test-new-arm [dev] config-check [pick_offsets_file]\n");
+        printf("  tennis test-new-arm [dev] config-check --pick-config <ci_config_file>\n");
+        printf("  tennis test-new-arm [dev] config-check --pick-park <ci_config_file>\n");
         printf("  tennis test-new-arm [dev] set <joint_name> <deg>\n");
         printf("  tennis test-new-arm [dev] raw <joint_name> <raw_0_4095>\n");
         printf("  tennis test-new-arm [dev] pose-save <name>\n");
@@ -1117,17 +1120,44 @@ int cmd_test_new_arm(const char* uart_dev, int argc, char** argv)
     }
 
     if (strcmp(cmd, "config-check") == 0) {
+        const bool park_config = argc == 6 && strcmp(argv[4], "--pick-park") == 0;
+        const bool ci_config = park_config || (argc == 6 && strcmp(argv[4], "--pick-config") == 0);
+        if (argc > 5 && !ci_config) {
+            print_usage();
+            return 2;
+        }
         LeKiwiPickConfig config;
         if (!config.load()) {
             printf("failed to load config/lekiwi_pick_config.txt\n");
             return 1;
         }
+        if (argc == 5 && !config.load(argv[4], true)) {
+            printf("failed to load pick offsets: %s\n", argv[4]);
+            return 1;
+        }
+        if (ci_config && !config.load(argv[5])) {
+            printf("failed to load pick configuration: %s\n", argv[5]);
+            return 1;
+        }
         std::string validation_error;
+        CiParkPose park;
+        if (park_config && !park.load(argv[5], validation_error)) {
+            printf("CI park config invalid: %s\n", validation_error.c_str());
+            return 1;
+        }
         if (!config.validate(validation_error)) {
             printf("config invalid: %s\n", validation_error.c_str());
             return 1;
         }
         printf("config ok: pick/place trajectories are inside configured safety limits\n");
+        if (park_config) {
+            for (size_t i = 0; i < park.target.size(); ++i) {
+                printf("CI park id=%zu raw=%d tolerance=%d\n", i + 1, park.target[i], park.tolerance[i]);
+            }
+        }
+        printf("pick offsets: forward=%.1f cm lateral=%.1f cm height=%.1f cm wrist=%.1f deg\n",
+               config.grab_forward_offset_cm, config.grab_lateral_offset_cm,
+               config.grab_height_offset_cm, config.grab_pitch_offset_deg);
         printf("motion: level=%d arm=%.1f deg/s home=%.1f deg/s gripper=%.1f deg/s "
                "pick_settle=%d ms carry_settle=%d ms place_settle=%d ms\n",
                config.motion_speed_level, config.arm_motion_speed_deg_s(),

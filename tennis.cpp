@@ -6,7 +6,7 @@
 //   - Ctrl-C safe exit
 
 #include <stdio.h>
-#include <math.h>
+#include <cmath>
 #include <time.h>
 #include <stdlib.h>
 #include <string.h>
@@ -474,6 +474,8 @@ static void usage(const char* prog) {
     LOGI("  Example lekiwi safe chase test: %s tennis.rknn auto 0 auto lekiwi --stop-after-chase", prog);
     LOGI("  Example bucket/place demo: %s tennis.rknn auto 0 auto lekiwi --bucket-place-demo", prog);
     LOGI("  Example robot CI flow: %s tennis.rknn auto 0 auto lekiwi --robot-ci-once", prog);
+    LOGI("  Add --pick-park to finish after simulated pickup and CARRY.");
+    LOGI("  Robot CI option: --pick-offsets <file>");
     LOGI("  %s test-uvc   [uvc_index]               -- capture one frame -> capture.jpg", prog);
     LOGI("  %s test-yolo  <model.rknn> [uvc_index]  -- detect one frame  -> result.jpg", prog);
     LOGI("  %s test-motor [uart_dev] [speed=N]       -- motor test", prog);
@@ -585,6 +587,9 @@ int main(int argc, char** argv)
     bool stop_after_chase = false;
     bool bucket_place_demo = false;
     bool robot_ci_once = false;
+    bool pick_park = false;
+    const char* pick_offsets_path = nullptr;
+    const char* pick_config_path = nullptr;
     bool robot_ci_wheel_verified = false;
     const char* stop_env = getenv("LEKIWI_STOP_AFTER_CHASE");
     if (stop_env && strcmp(stop_env, "0") != 0 && strcmp(stop_env, "false") != 0)
@@ -604,6 +609,12 @@ int main(int argc, char** argv)
             bucket_place_demo = true;
         } else if (strcmp(argv[i], "--robot-ci-once") == 0) {
             robot_ci_once = true;
+        } else if (strcmp(argv[i], "--pick-park") == 0) {
+            pick_park = true;
+        } else if (strcmp(argv[i], "--pick-offsets") == 0 && i + 1 < argc) {
+            pick_offsets_path = argv[++i];
+        } else if (strcmp(argv[i], "--pick-config") == 0 && i + 1 < argc) {
+            pick_config_path = argv[++i];
         } else {
             LOGE("Unknown option: %s", argv[i]);
             usage(argv[0]);
@@ -621,6 +632,49 @@ int main(int argc, char** argv)
     if (robot_ci_once && !use_lekiwi) {
         LOGE("--robot-ci-once requires platform=lekiwi");
         return 1;
+    }
+    if (pick_offsets_path && !robot_ci_once) {
+        LOGE("--pick-offsets requires --robot-ci-once");
+        return 1;
+    }
+    if (pick_config_path && (!robot_ci_once || pick_offsets_path)) {
+        LOGE("--pick-config requires --robot-ci-once and is exclusive with --pick-offsets");
+        return 1;
+    }
+    if (pick_park && (!robot_ci_once || !pick_config_path || bucket_place_demo || stop_after_chase)) {
+        LOGE("--pick-park requires --robot-ci-once, --pick-config and a pickup flow");
+        return 1;
+    }
+    CiParkPose park_pose;
+    std::string park_error;
+    if (pick_park && !park_pose.load(pick_config_path, park_error)) {
+        LOGE("Invalid CI park configuration: %s", park_error.c_str());
+        return 2;
+    }
+    LeKiwiPickConfig lekiwi_pick_base_config;
+    const bool base_config_loaded = lekiwi_pick_base_config.load();
+    if (pick_config_path &&
+        (!base_config_loaded || !lekiwi_pick_base_config.load(pick_config_path))) {
+        LOGE("Failed to load board configuration or robot CI configuration: %s", pick_config_path);
+        return pick_park ? 2 : 1;
+    }
+    if (pick_offsets_path &&
+        (!base_config_loaded || !lekiwi_pick_base_config.load(pick_offsets_path, true))) {
+        LOGE("Failed to load base grab configuration or pick offsets: %s", pick_offsets_path);
+        return 1;
+    }
+    std::string lekiwi_config_error;
+    if (!lekiwi_pick_base_config.validate(lekiwi_config_error)) {
+        LOGE("Invalid LeKiwi pick configuration: %s", lekiwi_config_error.c_str());
+        return pick_park ? 2 : 1;
+    }
+    if (pick_config_path || pick_offsets_path) {
+        LOGI("Pick configuration loaded: %s forward=%.1f cm lateral=%.1f cm height=%.1f cm wrist=%.1f deg",
+             pick_config_path ? pick_config_path : pick_offsets_path,
+             lekiwi_pick_base_config.grab_forward_offset_cm,
+             lekiwi_pick_base_config.grab_lateral_offset_cm,
+             lekiwi_pick_base_config.grab_height_offset_cm,
+             lekiwi_pick_base_config.grab_pitch_offset_deg);
     }
     const int stop_center_offset = use_lekiwi ? 0 : STOP_CENTER_OFFSET;
 
@@ -854,19 +908,10 @@ int main(int argc, char** argv)
     static const int STOP_AFTER_CHASE_CONFIRM = 3;
     int  bucket_lost_cnt  = 0;   // 连续找不到桶的帧数
     int  bucket_confirm   = 0;   // 连续看到桶的帧数（防抖）
-    LeKiwiMoveController lekiwi_move(FRAME_WIDTH, FRAME_HEIGHT);
+    LeKiwiMoveController lekiwi_move(FRAME_WIDTH, FRAME_HEIGHT, lekiwi_pick_base_config);
     LeKiwiArmController* lekiwi_arm_ctrl = use_lekiwi ? new LeKiwiArmController(*ft_arm_ptr) : nullptr;
     bool capture_paused_for_arm = false;
     bool fake_ball_logged = false;
-    LeKiwiPickConfig lekiwi_pick_base_config;
-    lekiwi_pick_base_config.load();
-    std::string lekiwi_config_error;
-    if (!lekiwi_pick_base_config.validate(lekiwi_config_error)) {
-        LOGE("Invalid config/lekiwi_pick_config.txt: %s",
-             lekiwi_config_error.c_str());
-        cleanup_and_exit();
-        return 1;
-    }
     LOGI("Motion profile level=%d arm=%.1f home=%.1f gripper=%.1f deg/s "
          "drive=%d/%d bucket=%d/%d brake_lookahead=%dms",
          lekiwi_pick_base_config.motion_speed_level,
@@ -894,6 +939,37 @@ int main(int argc, char** argv)
     if (robot_ci_once) lekiwi_pick_retry_offsets_cm.resize(1);
     size_t lekiwi_pick_retry_index = 0;
     LeKiwiPickConfig lekiwi_pick_attempt_config = lekiwi_pick_base_config;
+
+    const auto finish_robot_ci = [&]() {
+        const bool stopped = omni_base_ptr->stop_and_verify(
+            [] { return g_stop_requested != 0; });
+        if (!stopped || g_stop_requested || !omni_base_ptr->commands_ok() ||
+            !robot_ci_wheel_verified || !robot_ci_perf_passed ||
+            robot_ci_perf_results.size() != 2 || !robot_ci_ball_drive_seen ||
+            robot_ci_bucket_drive_seen == pick_park) {
+            printf("[ROBOT_CI] ATTEMPT_FAIL reason=incomplete_flow_or_stop_failure\n");
+            cleanup_and_exit();
+            return 1;
+        }
+        // Publish success only after releasing the camera, model, and bus.
+        const bool cleaned_up = cleanup_and_exit(true);
+        if (!cleaned_up || g_stop_requested) {
+            printf("[ROBOT_CI] ATTEMPT_FAIL reason=cleanup_or_interrupted\n");
+            return 1;
+        }
+        printf("[ROBOT_CI] PERF_SUMMARY windows=2 elapsed_s=%.2f processed=%" PRIu64 " effective_fps=%.2f\n",
+               robot_ci_elapsed_s, robot_ci_processed, robot_ci_average_fps);
+        printf("[ROBOT_CI] WHEEL_STOP=PASS wheels=3\n");
+        printf("[ROBOT_CI] SAFE_POSE=PASS pose=%s source=%s\n",
+               pick_park ? "ci-park" : "carry", pick_park ? "pick-park" : "flow");
+        printf("[ROBOT_CI] APPLICATION_PASS flow=1 perf_windows=2 processed=%" PRIu64
+               " elapsed_s=%.2f effective_fps=%.2f min_fps=%.2f wheels=3 directions=2"
+               " ball_seen=%d ball_drive=%d bucket_drive=%d safe_stop=1%s\n",
+               robot_ci_processed, robot_ci_elapsed_s, robot_ci_average_fps, robot_ci_min_fps,
+               robot_ci_ball_seen ? 1 : 0, robot_ci_ball_drive_seen ? 1 : 0,
+               robot_ci_bucket_drive_seen ? 1 : 0, pick_park ? " mode=pick-park" : "");
+        return 0;
+    };
 
     // ── Chase loop ────────────────────────────────────────────────────────────
     while (true) {
@@ -1030,7 +1106,7 @@ int main(int argc, char** argv)
                     log_forward_cm = lekiwi_pick_retry_offsets_cm[lekiwi_pick_retry_index].first;
                     log_height_cm = lekiwi_pick_retry_offsets_cm[lekiwi_pick_retry_index].second;
                 }
-                if (!lekiwi_arm_ctrl->begin_pick(lekiwi_pick_attempt_config)) {
+                if (!lekiwi_arm_ctrl->begin_pick(lekiwi_pick_attempt_config, pick_park)) {
                     dup2(g_saved_stderr, STDERR_FILENO);
                     printf("[GAME] PICK_BALL communication failure attempt=%zu/%zu offset_cm=(%.1f, %.1f): %s\n",
                            lekiwi_pick_retry_index + 1,
@@ -1076,6 +1152,21 @@ int main(int argc, char** argv)
             }
 
             if (lekiwi_arm_ctrl->done()) {
+                if (pick_park) {
+                    printf("[ROBOT_CI] PICK_SIMULATED holding=1 reason=fixture_has_no_reachable_ball\n");
+                    printf("[ROBOT_CI] CI_PARK_BEGIN target=%d,%d,%d,%d,%d tolerance=%d,%d,%d,%d,%d\n",
+                           park_pose.target[0], park_pose.target[1], park_pose.target[2],
+                           park_pose.target[3], park_pose.target[4],
+                           park_pose.tolerance[0], park_pose.tolerance[1], park_pose.tolerance[2],
+                           park_pose.tolerance[3], park_pose.tolerance[4]);
+                    if (!ft_arm_ptr->move_ci_park(park_pose, [] { return g_stop_requested != 0; })) {
+                        printf("[ROBOT_CI] ATTEMPT_FAIL reason=park_failure detail=%s\n",
+                               ft_arm_ptr->last_error().c_str());
+                        cleanup_and_exit();
+                        return 1;
+                    }
+                    return finish_robot_ci();
+                }
                 if (capture_paused_for_arm) {
                     const double start_ms = monotonic_ms_now();
                     if (capture.resume() != 0) {
@@ -1259,7 +1350,7 @@ int main(int argc, char** argv)
             }
             if (lekiwi_arm_ctrl && !lekiwi_arm_ctrl->active() &&
                 !lekiwi_arm_ctrl->done() && !lekiwi_arm_ctrl->failed()) {
-                if (!lekiwi_arm_ctrl->begin_put()) {
+                if (!lekiwi_arm_ctrl->begin_put(pick_config_path ? &lekiwi_pick_base_config : nullptr)) {
                     dup2(g_saved_stderr, STDERR_FILENO);
                     printf("[GAME] PUT_BALL communication failure, stopping: %s\n",
                            lekiwi_arm_ctrl->last_error().c_str());
@@ -1309,37 +1400,7 @@ int main(int argc, char** argv)
                     dup2(g_devnull, STDERR_FILENO);
                 }
                 if (robot_ci_once) {
-                    const bool stopped = omni_base_ptr->stop_and_verify(
-                        [] { return g_stop_requested != 0; });
-                    if (!stopped || g_stop_requested || !omni_base_ptr->commands_ok() ||
-                        !robot_ci_wheel_verified || !robot_ci_perf_passed || robot_ci_perf_results.size() != 2 ||
-                        !robot_ci_ball_drive_seen || !robot_ci_bucket_drive_seen) {
-                        printf("[ROBOT_CI] ATTEMPT_FAIL reason=incomplete_flow_or_stop_failure\n");
-                        cleanup_and_exit();
-                        return 1;
-                    }
-                    // The application owns the verdict. No success summary may
-                    // precede model cleanup or another fallible device action.
-                    const bool cleaned_up = cleanup_and_exit(true);
-                    if (!cleaned_up || g_stop_requested) {
-                        printf("[ROBOT_CI] ATTEMPT_FAIL reason=cleanup_or_interrupted\n");
-                        return 1;
-                    }
-                    printf("[ROBOT_CI] PERF_SUMMARY windows=2 elapsed_s=%.2f processed=%" PRIu64 " effective_fps=%.2f\n",
-                           robot_ci_elapsed_s, robot_ci_processed, robot_ci_average_fps);
-                    printf("[ROBOT_CI] WHEEL_STOP=PASS wheels=3\n");
-                    // The put sequence finishes with CARRY followed only by a
-                    // gripper-close step, so all arm joints are already in the
-                    // compact driving pose before CI may remove power.
-                    printf("[ROBOT_CI] SAFE_POSE=PASS pose=carry source=flow\n");
-                    printf("[ROBOT_CI] APPLICATION_PASS flow=1 perf_windows=2 processed=%" PRIu64
-                           " elapsed_s=%.2f effective_fps=%.2f min_fps=%.2f wheels=3 directions=2"
-                           " ball_seen=%d ball_drive=%d bucket_drive=%d safe_stop=1\n",
-                           robot_ci_processed, robot_ci_elapsed_s, robot_ci_average_fps, robot_ci_min_fps,
-                           robot_ci_ball_seen ? 1 : 0,
-                           robot_ci_ball_drive_seen ? 1 : 0,
-                           robot_ci_bucket_drive_seen ? 1 : 0);
-                    return 0;
+                    return finish_robot_ci();
                 }
                 if (bucket_place_demo) {
                     dup2(g_saved_stderr, STDERR_FILENO);
@@ -1670,7 +1731,7 @@ int main(int argc, char** argv)
                     game_state = GameState::PICK_BALL;
                     if (lekiwi_arm_ctrl) lekiwi_arm_ctrl->reset();
                     lekiwi_move.reset();
-                    lekiwi_pick_base_config.load();
+                    if (!pick_config_path && !pick_offsets_path) lekiwi_pick_base_config.load();
                     dup2(g_saved_stderr, STDERR_FILENO);
                     printf("[GAME] -> PICK_BALL attempt=%zu/%zu\n",
                            lekiwi_pick_retry_index + 1,
@@ -1883,7 +1944,7 @@ int main(int argc, char** argv)
                     game_state = GameState::PICK_BALL;
                     if (lekiwi_arm_ctrl) lekiwi_arm_ctrl->reset();
                     lekiwi_move.reset();
-                    lekiwi_pick_base_config.load();
+                    if (!pick_config_path && !pick_offsets_path) lekiwi_pick_base_config.load();
                     dup2(g_saved_stderr, STDERR_FILENO);
                     printf("[GAME] -> PICK_BALL attempt=%zu/%zu\n",
                            lekiwi_pick_retry_index + 1,
