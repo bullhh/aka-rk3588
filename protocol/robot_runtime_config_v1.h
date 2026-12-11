@@ -8,6 +8,7 @@
 
 #define ROBOT_RUNTIME_CONFIG_MAGIC 0x31474652U
 #define ROBOT_RUNTIME_CONFIG_VERSION 1U
+#define ROBOT_RUNTIME_CONFIG_VERSION_CI_PARK 2U
 #define ROBOT_CONFIG_MESSAGE_MAGIC 0x31474643U
 #define ROBOT_CONFIG_MESSAGE_VERSION 1U
 #define ROBOT_CONFIG_MESSAGE_SIZE 48U
@@ -58,6 +59,12 @@ enum robot_config_status {
 #define ROBOT_CONTROL_CHECK_WHEEL_DIRECTIONS 8U
 #define ROBOT_CONTROL_CHECK_WHEEL_STOP 16U
 #define ROBOT_CONTROL_CHECKS_REQUIRED 31U
+#define ROBOT_CONTROL_CHECK_PICK_CLOSED (1U << 5)
+#define ROBOT_CONTROL_CHECK_PARK (1U << 6)
+#define ROBOT_CONTROL_CHECKS_PICK_PARK (ROBOT_CONTROL_CHECK_PICK_CLOSED | \
+	ROBOT_CONTROL_CHECK_ARM_ENDPOINT | ROBOT_CONTROL_CHECK_STOP_COMMAND | \
+	ROBOT_CONTROL_CHECK_WHEEL_DIRECTIONS | ROBOT_CONTROL_CHECK_WHEEL_STOP | \
+	ROBOT_CONTROL_CHECK_PARK)
 
 /* CONTROL_RESULT payload; all fields are little-endian on supported peers.
  * Each bit records a completed check in this configuration session.
@@ -104,6 +111,16 @@ struct robot_runtime_config_v1 {
 	uint16_t reserved[4];
 };
 
+/* CI sends v2 with an explicit park target. Manual operation still sends v1.
+ * Each tolerance applies to the corresponding arm axis, excluding the gripper.
+ */
+struct robot_runtime_config_v2 {
+	struct robot_runtime_config_v1 base;
+	uint16_t ci_park_pose[ROBOT_JOINT_COUNT];
+	uint16_t ci_park_tolerance[ROBOT_JOINT_COUNT - 1U];
+	uint16_t reserved;
+};
+
 /* One fixed IVC slot. Configuration messages use stop-and-wait: every BEGIN,
  * CHUNK and COMMIT receives a response on the reverse ring before the sender
  * advances.
@@ -141,11 +158,15 @@ static inline uint32_t robot_config_crc32(const void *data, size_t size)
 #if defined(__cplusplus)
 static_assert(sizeof(struct robot_runtime_config_v1) == 180U,
 	      "robot runtime configuration wire size changed");
+static_assert(sizeof(struct robot_runtime_config_v2) == 204U,
+	      "CI robot runtime configuration wire size changed");
 static_assert(sizeof(struct robot_config_message_v1) == ROBOT_CONFIG_MESSAGE_SIZE,
 	      "robot configuration message must fill one IVC slot");
 #elif defined(__STDC_VERSION__) && __STDC_VERSION__ >= 201112L
 _Static_assert(sizeof(struct robot_runtime_config_v1) == 180U,
 	       "robot runtime configuration wire size changed");
+_Static_assert(sizeof(struct robot_runtime_config_v2) == 204U,
+	       "CI robot runtime configuration wire size changed");
 _Static_assert(sizeof(struct robot_config_message_v1) == ROBOT_CONFIG_MESSAGE_SIZE,
 	       "robot configuration message must fill one IVC slot");
 #endif

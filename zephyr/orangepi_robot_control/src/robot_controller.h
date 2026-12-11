@@ -34,6 +34,7 @@ enum robot_state {
 	ROBOT_STATE_CI_WHEELS,
 	ROBOT_STATE_TEST_COMPLETE,
 	ROBOT_STATE_FAULT,
+	ROBOT_STATE_CI_PARK,
 };
 
 struct arm_motion {
@@ -46,7 +47,7 @@ struct arm_motion {
 
 struct robot_controller {
 	struct feetech_bus *bus;
-	struct robot_runtime_config_v1 config;
+	struct robot_runtime_config_v2 config;
 	struct perception_result_v2 latest;
 	struct arm_motion motion;
 	enum robot_state state;
@@ -55,6 +56,7 @@ struct robot_controller {
 	uint64_t completed_cycles;
     uint32_t ci_checks;
     int64_t wheel_deadline_ms;
+    uint8_t ci_park_samples;
     uint8_t wheel_stage;
     uint8_t wheel_index;
     uint8_t wheel_groups;
@@ -71,11 +73,12 @@ struct robot_controller {
 	bool have_input;
 	bool wheel_command_valid;
 	bool robot_ci_mode;
+	bool ci_pick_park;
 };
 
 int robot_controller_init(struct robot_controller *controller,
 				  struct feetech_bus *bus,
-				  const struct robot_runtime_config_v1 *config);
+				  const struct robot_runtime_config_v2 *config);
 void robot_controller_process_perception(
 	struct robot_controller *controller,
 	const struct perception_result_v2 *result, int64_t received_ms);
@@ -87,7 +90,7 @@ const char *robot_controller_state_name(const struct robot_controller *controlle
 bool robot_controller_prepare_config_update(struct robot_controller *controller);
 int robot_controller_apply_config(
 	struct robot_controller *controller,
-	const struct robot_runtime_config_v1 *config);
+	const struct robot_runtime_config_v2 *config);
 
 /* Caller holds controller_lock; send the returned snapshot after unlocking. */
 void robot_controller_control_result(

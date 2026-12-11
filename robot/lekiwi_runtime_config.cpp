@@ -43,6 +43,9 @@ struct PickValues {
     int bucket_near = 25;
     int bucket_reverse = 25;
     int bucket_turn = 18;
+    float ci_park[ROBOT_JOINT_COUNT - 1U] = {};
+    bool ci_park_is_raw[ROBOT_JOINT_COUNT - 1U] = {};
+    uint16_t ci_park_tolerance[ROBOT_JOINT_COUNT - 1U] = {};
 };
 
 struct GrabTarget {
@@ -63,7 +66,7 @@ static std::string trim(std::string value) {
 }
 
 static bool load_values(const std::string& path, PickValues& values,
-                        std::string& error) {
+                        bool ci_park, std::string& error) {
     std::ifstream input(path);
     if (!input.is_open()) {
         error = "cannot open pick configuration: " + path;
@@ -126,6 +129,26 @@ static bool load_values(const std::string& path, PickValues& values,
     set_int("bucket_stop_size_px", values.bucket_target);
     set_int("bucket_center_tolerance_px", values.bucket_center);
     set_int("bucket_stable_frames", values.bucket_stable);
+    if (ci_park) {
+        for (size_t axis = 0; axis < ROBOT_JOINT_COUNT - 1U; ++axis) {
+            const std::string key = "ci_park_id" + std::to_string(axis + 1U);
+            const auto logical = parsed.find(key + "_deg");
+            const auto raw = parsed.find(key + "_raw");
+            if ((logical == parsed.end()) == (raw == parsed.end())) {
+                error = "CI park requires exactly one of " + key + "_deg or " + key + "_raw";
+                return false;
+            }
+            values.ci_park_is_raw[axis] = raw != parsed.end();
+            values.ci_park[axis] = values.ci_park_is_raw[axis] ? raw->second : logical->second;
+            const auto tolerance = parsed.find(key + "_tolerance_raw");
+            const float limit = tolerance == parsed.end() ? 220.0f : tolerance->second;
+            if (limit < 1.0f || limit > 4095.0f || limit != std::floor(limit)) {
+                error = "invalid " + key + "_tolerance_raw";
+                return false;
+            }
+            values.ci_park_tolerance[axis] = static_cast<uint16_t>(limit);
+        }
+    }
     return true;
 }
 
@@ -238,17 +261,18 @@ static float remove_controller_correction(size_t joint, float value) {
     return value / scales[joint] + offsets[joint];
 }
 
+static const char* const joint_names[ROBOT_JOINT_COUNT] = {
+    "arm_shoulder_pan", "arm_shoulder_lift", "arm_elbow_flex",
+    "arm_wrist_flex", "arm_wrist_roll", "arm_gripper",
+};
+
 static bool to_raw(const LekiwiCalibration& calibration, size_t joint,
                    float logical, uint16_t& raw, std::string& error) {
-    static const char* names[ROBOT_JOINT_COUNT] = {
-        "arm_shoulder_pan", "arm_shoulder_lift", "arm_elbow_flex",
-        "arm_wrist_flex", "arm_wrist_roll", "arm_gripper",
-    };
-    const JointCalibration* entry = calibration.get(names[joint]);
+    const JointCalibration* entry = calibration.get(joint_names[joint]);
     if (entry == nullptr || entry->id != static_cast<int>(joint + 1U) ||
         entry->range_min < 0 || entry->range_max > 4095 ||
         entry->range_min >= entry->range_max) {
-        error = std::string("invalid calibration for ") + names[joint];
+        error = std::string("invalid calibration for ") + joint_names[joint];
         return false;
     }
     const float minimum = joint == 5U ? 0.0f : -100.0f;
@@ -309,13 +333,14 @@ static bool validate_values(const PickValues& values, const GrabTarget& grab,
 
 } // namespace
 
-bool build_lekiwi_runtime_config(
+static bool build_runtime_config(
     const std::string& calibration_path,
     const std::string& pick_config_path,
     robot_runtime_config_v1& output,
+    robot_runtime_config_v2* ci_park,
     std::string& error) {
     PickValues values;
-    if (!load_values(pick_config_path, values, error)) return false;
+    if (!load_values(pick_config_path, values, ci_park != nullptr, error)) return false;
     apply_motion_profile(values);
 
     LekiwiCalibration calibration;
@@ -414,5 +439,47 @@ bool build_lekiwi_runtime_config(
     output.gripper_range_min = static_cast<uint16_t>(gripper->range_min);
     output.gripper_range_max = static_cast<uint16_t>(gripper->range_max);
     output.gripper_hold_percent = 25U;
+    if (ci_park != nullptr) {
+        for (size_t axis = 0; axis < ROBOT_JOINT_COUNT - 1U; ++axis) {
+            const float target = values.ci_park[axis];
+            uint16_t& raw = ci_park->ci_park_pose[axis];
+            if (values.ci_park_is_raw[axis]) {
+                const JointCalibration* entry = calibration.get(joint_names[axis]);
+                if (target < entry->range_min || target > entry->range_max ||
+                    target != std::floor(target)) {
+                    error = std::string("CI park target outside calibrated range for ") +
+                            joint_names[axis];
+                    return false;
+                }
+                raw = static_cast<uint16_t>(target);
+            } else {
+                const float corrected = remove_controller_correction(axis, target);
+                if (corrected < -100.0f || corrected > 100.0f) {
+                    error = std::string("CI park angle outside calibrated range for ") +
+                            joint_names[axis];
+                    return false;
+                }
+                if (!to_raw(calibration, axis, target, raw, error)) return false;
+            }
+            ci_park->ci_park_tolerance[axis] = values.ci_park_tolerance[axis];
+        }
+        ci_park->ci_park_pose[ROBOT_JOINT_COUNT - 1U] =
+            output.poses[ROBOT_POSE_HOME_CLOSED][ROBOT_JOINT_COUNT - 1U];
+        ci_park->reserved = 0U;
+        output.version = ROBOT_RUNTIME_CONFIG_VERSION_CI_PARK;
+        output.size = sizeof(*ci_park);
+    }
     return true;
+}
+
+bool build_lekiwi_runtime_config(
+    const std::string& calibration_path, const std::string& pick_config_path,
+    robot_runtime_config_v1& output, std::string& error) {
+    return build_runtime_config(calibration_path, pick_config_path, output, nullptr, error);
+}
+
+bool build_lekiwi_ci_park_config(
+    const std::string& calibration_path, const std::string& pick_config_path,
+    robot_runtime_config_v2& output, std::string& error) {
+    return build_runtime_config(calibration_path, pick_config_path, output.base, &output, error);
 }

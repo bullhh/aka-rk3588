@@ -48,16 +48,15 @@ def inspect_package(path):
 
 def release_notes(tag, repo, path, digest, metadata):
     source = metadata["aka"]["commit"]
-    sdk = (metadata.get("ivc_sdk") or {}).get("commit", "not recorded")
     instructions = f"https://github.com/{repo}/blob/{quote(tag, safe='')}/packages/README.md"
-    return f"""Precompiled AArch64 perception runtime for the AxVisor StarryOS + Zephyr dual-guest robot scenario.
+    return f"""AArch64 perception runtime exported from the accepted BallPick-Robot-Real StarryOS + Zephyr deployment.
 
 Includes the perception program, RKNN/UVC/USB/JPEG/udev libraries, model, reference configuration and launch scripts. No compilation is needed for installation.
 
 - AKA source: `{source}`
-- IVC SDK: `{sdk}`
+- Guest transport: IVSHMEM. The complete Demo and the pickup-and-park flow use the firmware and configuration pairs documented with the guest images.
 - Install inside the perception guest at `/opt/aka`. Preserve the robot's existing `config/` when upgrading.
-- Requires the matching system environment and a Zephyr image with compatible AKA control support. System images and Linux kernel modules are not included.
+- The shared Jammy guest disk, StarryOS kernel, compatible Zephyr firmware and boot configurations are separate assets in this release.
 - [Installation and usage]({instructions})
 
 Download `{path.name}` and `{path.name}.sha256`, then verify:

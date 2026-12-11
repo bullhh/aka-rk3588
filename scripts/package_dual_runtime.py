@@ -33,6 +33,7 @@ SYSTEM_LIBRARIES = {
     "libc.so.6", "libm.so.6", "libpthread.so.0", "libdl.so.2",
     "librt.so.1", "libstdc++.so.6", "libgcc_s.so.1", "ld-linux-aarch64.so.1",
 }
+LAUNCHERS = {"run_dual_pick.sh", "run_dual_pick_ci_once.sh", "run_dual_pick_demo_once.sh"}
 
 
 def sha256(data):
@@ -95,7 +96,7 @@ def collect_runtime(root):
     payload = {}
     for name, expected in sorted(hashes.items()):
         if (PurePosixPath(name).parts[0] not in {"bin", "lib", "models", "config", "licenses"}
-                and name not in {"run_dual_pick.sh", "run_dual_pick_ci_once.sh"}):
+                and name not in LAUNCHERS):
             raise ValueError(f"unexpected file in runtime manifest: {name}")
         path = source_file(root, name)
         data = path.read_bytes()

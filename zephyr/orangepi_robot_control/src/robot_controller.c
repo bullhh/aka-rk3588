@@ -11,11 +11,14 @@
 #include <string.h>
 
 #define ENDPOINT_TOLERANCE_RAW 220U
+#define CI_PARK_INTERPOLATION_MS 2200U
+#define CI_PARK_TIMEOUT_MS 2500U
+#define CI_PARK_STABLE_SAMPLES 3U
 
 static const uint16_t *pose(const struct robot_controller *controller,
 			    enum robot_pose_index index)
 {
-	return controller->config.poses[index];
+	return controller->config.base.poses[index];
 }
 
 static const char *state_name(enum robot_state state)
@@ -40,6 +43,7 @@ static const char *state_name(enum robot_state state)
 	case ROBOT_STATE_RECOVER_OPEN: return "recover-open";
 	case ROBOT_STATE_RECOVER_HOME: return "recover-home";
 	case ROBOT_STATE_CI_WHEELS: return "ci-wheels";
+	case ROBOT_STATE_CI_PARK: return "ci-park";
 	case ROBOT_STATE_TEST_COMPLETE: return "test-complete";
 	case ROBOT_STATE_FAULT: return "fault";
 	default: return "unknown";
@@ -87,6 +91,16 @@ static void fault(struct robot_controller *controller, const char *reason, int s
 	command_wheels(controller, 0, 0, "FAULT_STOP");
 	set_state(controller, ROBOT_STATE_FAULT);
 	printk("ZEPHYR_ROBOT_FAULT reason=%s status=%d\n", reason, status);
+}
+
+static int begin_motion(struct robot_controller *controller, enum robot_state state,
+			const uint16_t target[FEETECH_ARM_COUNT], uint32_t duration_ms);
+
+static void begin_ci_park(struct robot_controller *controller)
+{
+	controller->ci_park_samples = 0U;
+	(void)begin_motion(controller, ROBOT_STATE_CI_PARK,
+			   controller->config.ci_park_pose, CI_PARK_INTERPOLATION_MS);
 }
 
 /* Only the controller owner touches the bus. Read position and speed together
@@ -138,7 +152,16 @@ static void wheel_stage_begin(struct robot_controller *controller, uint8_t stage
     memset(controller->wheel_positions, 0, sizeof(controller->wheel_positions));
     controller->wheel_sample_matches = true;
     controller->wheel_deadline_ms = now_ms + 2000;
-    const int16_t speed = wheel_direction(stage) * 15;
+    static const int16_t ci_wheel_speed[] = {5, 7, 12, 15};
+    const bool use_ci_profile =
+        controller->config.base.version == ROBOT_RUNTIME_CONFIG_VERSION_CI_PARK;
+    const unsigned int level = CLAMP(controller->config.base.motion_speed_level,
+                                     1U, ARRAY_SIZE(ci_wheel_speed));
+    const int16_t limit = use_ci_profile ? ci_wheel_speed[level - 1U] : 15;
+    const int16_t speed = wheel_direction(stage) * limit;
+    if (stage == 0U && use_ci_profile) {
+        printk("ZEPHYR_CI_WHEEL_PROFILE level=%u speed=%d\n", level, limit);
+    }
     controller->wheel_command_valid = false;
     command_wheels(controller, -speed, speed, "CI_WHEEL_FEEDBACK");
 }
@@ -187,7 +210,19 @@ static void wheel_feedback_tick(struct robot_controller *controller, int64_t now
     }
     if (controller->wheel_stage == 4U) {
         controller->ci_checks |= ROBOT_CONTROL_CHECK_WHEEL_STOP;
-        set_state(controller, ROBOT_STATE_TEST_COMPLETE);
+        if (controller->ci_pick_park) {
+            if ((controller->ci_checks & ROBOT_CONTROL_CHECK_PARK) != 0U) {
+                set_state(controller, ROBOT_STATE_TEST_COMPLETE);
+            } else {
+                controller->ci_checks &= ~ROBOT_CONTROL_CHECK_WHEEL_STOP;
+                (void)begin_motion(controller, ROBOT_STATE_PICK_HOME,
+                                   pose(controller, ROBOT_POSE_HOME), 3000U);
+            }
+        } else if (controller->config.base.version == ROBOT_RUNTIME_CONFIG_VERSION_CI_PARK) {
+            begin_ci_park(controller);
+        } else {
+            set_state(controller, ROBOT_STATE_TEST_COMPLETE);
+        }
         return;
     }
     wheel_stage_begin(controller, controller->wheel_stage + 1U, now_ms);
@@ -277,48 +312,56 @@ static void control_ball(struct robot_controller *controller)
 {
 	const struct perception_result_v2 *result = &controller->latest;
 	if ((result->flags & PERCEPTION_TARGET_VISIBLE) == 0U) {
-		const int16_t speed = (int16_t)controller->config.ball_search_speed;
+		const int16_t speed = (int16_t)controller->config.base.ball_search_speed;
 		const int16_t turn = controller->last_ball_side < 0 ? -speed : speed;
 		controller->stable_frames = 0U;
 		command_wheels(controller, -turn, turn, "SEARCH_BALL");
 		return;
 	}
 	const int32_t center_error = (int32_t)result->center_x - result->frame_width / 2;
-	if (center_error < -(int32_t)controller->config.ball_center_tolerance) {
+	if (center_error < -(int32_t)controller->config.base.ball_center_tolerance) {
 		controller->last_ball_side = -1;
 		controller->stable_frames = 0U;
-		const int16_t speed = (int16_t)controller->config.ball_turn_speed;
+		const int16_t speed = (int16_t)controller->config.base.ball_turn_speed;
 		command_wheels(controller, -speed, speed, "BALL_LEFT");
 		return;
 	}
-	if (center_error > (int32_t)controller->config.ball_center_tolerance) {
+	if (center_error > (int32_t)controller->config.base.ball_center_tolerance) {
 		controller->last_ball_side = 1;
 		controller->stable_frames = 0U;
-		const int16_t speed = (int16_t)controller->config.ball_turn_speed;
+		const int16_t speed = (int16_t)controller->config.base.ball_turn_speed;
 		command_wheels(controller, speed, -speed, "BALL_RIGHT");
 		return;
 	}
 	const uint32_t size = MAX(result->box_width, result->box_height);
-	if (size + controller->config.ball_size_tolerance <
-	    controller->config.ball_target_size) {
+	if (size + controller->config.base.ball_size_tolerance <
+	    controller->config.base.ball_target_size) {
 		controller->stable_frames = 0U;
-		const int16_t speed = size + 30U < controller->config.ball_target_size ?
-			(int16_t)controller->config.ball_far_speed :
-			(int16_t)controller->config.ball_near_speed;
+		const int16_t speed = size + 30U < controller->config.base.ball_target_size ?
+			(int16_t)controller->config.base.ball_far_speed :
+			(int16_t)controller->config.base.ball_near_speed;
 		command_wheels(controller, speed, speed, "BALL_FORWARD");
 		return;
 	}
-	if (size > controller->config.ball_target_size +
-	    controller->config.ball_size_tolerance) {
+	if (size > controller->config.base.ball_target_size +
+	    controller->config.base.ball_size_tolerance) {
 		controller->stable_frames = 0U;
-		const int16_t speed = (int16_t)controller->config.ball_reverse_speed;
+		const int16_t speed = (int16_t)controller->config.base.ball_reverse_speed;
 		command_wheels(controller, -speed, -speed, "BALL_REVERSE");
 		return;
 	}
 	command_wheels(controller, 0, 0, "BALL_ALIGNED");
-	if (++controller->stable_frames >= controller->config.ball_stable_frames) {
-		(void)begin_motion(controller, ROBOT_STATE_PICK_HOME,
-				   pose(controller, ROBOT_POSE_HOME), 3000U);
+	if (controller->state == ROBOT_STATE_FAULT) {
+		return;
+	}
+	if (++controller->stable_frames >= controller->config.base.ball_stable_frames) {
+		if (controller->ci_pick_park) {
+			set_state(controller, ROBOT_STATE_CI_WHEELS);
+			wheel_stage_begin(controller, 0U, k_uptime_get());
+		} else {
+			(void)begin_motion(controller, ROBOT_STATE_PICK_HOME,
+					   pose(controller, ROBOT_POSE_HOME), 3000U);
+		}
 	}
 }
 
@@ -327,44 +370,44 @@ static void control_bucket(struct robot_controller *controller)
 	const struct perception_result_v2 *result = &controller->latest;
 	if ((result->flags & PERCEPTION_BUCKET_VISIBLE) == 0U) {
 		controller->stable_frames = 0U;
-		const int16_t speed = (int16_t)controller->config.bucket_search_speed;
+		const int16_t speed = (int16_t)controller->config.base.bucket_search_speed;
 		command_wheels(controller, -speed, speed, "SEARCH_BUCKET");
 		return;
 	}
 	const int32_t center_error = (int32_t)result->bucket_center_x -
 				     result->frame_width / 2;
-	if (center_error < -(int32_t)controller->config.bucket_center_tolerance) {
+	if (center_error < -(int32_t)controller->config.base.bucket_center_tolerance) {
 		controller->stable_frames = 0U;
-		const int16_t speed = (int16_t)controller->config.bucket_turn_speed;
+		const int16_t speed = (int16_t)controller->config.base.bucket_turn_speed;
 		command_wheels(controller, -speed, speed, "BUCKET_LEFT");
 		return;
 	}
-	if (center_error > (int32_t)controller->config.bucket_center_tolerance) {
+	if (center_error > (int32_t)controller->config.base.bucket_center_tolerance) {
 		controller->stable_frames = 0U;
-		const int16_t speed = (int16_t)controller->config.bucket_turn_speed;
+		const int16_t speed = (int16_t)controller->config.base.bucket_turn_speed;
 		command_wheels(controller, speed, -speed, "BUCKET_RIGHT");
 		return;
 	}
 	const uint32_t size = integer_sqrt((uint32_t)result->bucket_box_width *
 					   result->bucket_box_height);
-	if (size + controller->config.bucket_size_tolerance <
-	    controller->config.bucket_target_size) {
+	if (size + controller->config.base.bucket_size_tolerance <
+	    controller->config.base.bucket_target_size) {
 		controller->stable_frames = 0U;
-		const int16_t speed = size + 60U < controller->config.bucket_target_size ?
-			(int16_t)controller->config.bucket_far_speed :
-			(int16_t)controller->config.bucket_near_speed;
+		const int16_t speed = size + 60U < controller->config.base.bucket_target_size ?
+			(int16_t)controller->config.base.bucket_far_speed :
+			(int16_t)controller->config.base.bucket_near_speed;
 		command_wheels(controller, speed, speed, "BUCKET_FORWARD");
 		return;
 	}
-	if (size > controller->config.bucket_target_size +
-	    controller->config.bucket_size_tolerance) {
+	if (size > controller->config.base.bucket_target_size +
+	    controller->config.base.bucket_size_tolerance) {
 		controller->stable_frames = 0U;
-		const int16_t speed = (int16_t)controller->config.bucket_reverse_speed;
+		const int16_t speed = (int16_t)controller->config.base.bucket_reverse_speed;
 		command_wheels(controller, -speed, -speed, "BUCKET_REVERSE");
 		return;
 	}
 	command_wheels(controller, 0, 0, "BUCKET_ALIGNED");
-	if (++controller->stable_frames >= controller->config.bucket_stable_frames) {
+	if (++controller->stable_frames >= controller->config.base.bucket_stable_frames) {
 		(void)begin_motion(controller, ROBOT_STATE_PLACE_APPROACH,
 				   pose(controller, ROBOT_POSE_PLACE_APPROACH), 2500U);
 	}
@@ -432,8 +475,12 @@ static void advance_motion(struct robot_controller *controller, int64_t now_ms)
 		set_state(controller, ROBOT_STATE_PICK_VERIFY);
 		break;
 	case ROBOT_STATE_PICK_CLEAR:
-		(void)begin_motion(controller, ROBOT_STATE_PICK_CARRY,
-				   pose(controller, ROBOT_POSE_CARRY), 2500U);
+		if (controller->ci_pick_park) {
+			begin_ci_park(controller);
+		} else {
+			(void)begin_motion(controller, ROBOT_STATE_PICK_CARRY,
+					   pose(controller, ROBOT_POSE_CARRY), 2500U);
+		}
 		break;
 	case ROBOT_STATE_PICK_CARRY:
 		set_state(controller, ROBOT_STATE_SEARCH_BUCKET);
@@ -499,13 +546,13 @@ static void verify_pick(struct robot_controller *controller)
 		fault(controller, "pick-feedback", result);
 		return;
 	}
-	const int32_t gripper_span = MAX((int32_t)controller->config.gripper_range_max -
-					 (int32_t)controller->config.gripper_range_min, 1);
+	const int32_t gripper_span = MAX((int32_t)controller->config.base.gripper_range_max -
+					 (int32_t)controller->config.base.gripper_range_min, 1);
 	const int32_t logical_percent = CLAMP(
-		((int32_t)positions[5] - (int32_t)controller->config.gripper_range_min) *
+		((int32_t)positions[5] - (int32_t)controller->config.base.gripper_range_min) *
 		100 / gripper_span, 0, 100);
 	const bool measured_holding =
-		logical_percent > controller->config.gripper_hold_percent ||
+		logical_percent > controller->config.base.gripper_hold_percent ||
 				      (gripper_status & 0x20U) != 0U;
 	const bool holding = measured_holding || controller->robot_ci_mode;
 	printk("ZEPHYR_PICK_VERIFY holding=%u measured_holding=%u simulated=%u "
@@ -513,6 +560,17 @@ static void verify_pick(struct robot_controller *controller)
 	       measured_holding, controller->robot_ci_mode && !measured_holding,
 	       positions[5], logical_percent, gripper_status);
 	if (holding) {
+		if (controller->ci_pick_park) {
+			controller->wheel_command_valid = false;
+			command_wheels(controller, 0, 0, "ROBOT_CI_PICK_STOP");
+			if (controller->state == ROBOT_STATE_FAULT) {
+				return;
+			}
+			controller->ci_checks |= ROBOT_CONTROL_CHECK_PICK_CLOSED |
+				ROBOT_CONTROL_CHECK_ARM_ENDPOINT | ROBOT_CONTROL_CHECK_STOP_COMMAND;
+			printk("ZEPHYR_CI_PICK_CLOSED\n");
+		}
+		/* Lift through the known clearance pose before folding from the floor. */
 		(void)begin_motion(controller, ROBOT_STATE_PICK_CLEAR,
 				   pose(controller, ROBOT_POSE_CLEAR), 1800U);
 	} else {
@@ -524,11 +582,11 @@ static void verify_pick(struct robot_controller *controller)
 
 int robot_controller_init(struct robot_controller *controller,
 				  struct feetech_bus *bus,
-				  const struct robot_runtime_config_v1 *config)
+				  const struct robot_runtime_config_v2 *config)
 {
 	memset(controller, 0, sizeof(*controller));
 	controller->bus = bus;
-	memcpy(&controller->config, config, sizeof(controller->config));
+	controller->config = *config;
 	controller->state = ROBOT_STATE_STARTUP_HOME;
 	controller->last_ball_side = 1;
 	return begin_motion(controller, ROBOT_STATE_STARTUP_HOME,
@@ -551,15 +609,17 @@ bool robot_controller_prepare_config_update(struct robot_controller *controller)
 
 int robot_controller_apply_config(
 	struct robot_controller *controller,
-	const struct robot_runtime_config_v1 *config)
+	const struct robot_runtime_config_v2 *config)
 {
 	if (!robot_controller_prepare_config_update(controller)) {
 		return -EBUSY;
 	}
-	memcpy(&controller->config, config, sizeof(controller->config));
+	controller->config = *config;
 	controller->robot_ci_mode = false;
+	controller->ci_pick_park = false;
 	controller->completed_cycles = 0;
 	controller->ci_checks = 0;
+	controller->ci_park_samples = 0U;
 	controller->fault_code = 0;
 	controller->wheel_command_valid = false;
 	controller->state = ROBOT_STATE_STARTUP_HOME;
@@ -574,7 +634,19 @@ void robot_controller_process_perception(
 	controller->latest = *result;
 	controller->last_input_ms = received_ms;
 	controller->have_input = true;
+	const bool pick_park_frame =
+		(result->flags & PERCEPTION_ROBOT_CI_PICK_PARK) != 0U &&
+		controller->config.base.version == ROBOT_RUNTIME_CONFIG_VERSION_CI_PARK;
+	/* Pick/park preview frames exercise the transport with the chassis idle. */
+	if (pick_park_frame && (result->flags & PERCEPTION_ROBOT_CI) == 0U) {
+		return;
+	}
 	if ((result->flags & PERCEPTION_ROBOT_CI) != 0U) {
+		if (!controller->robot_ci_mode &&
+		    (controller->state == ROBOT_STATE_STARTUP_HOME ||
+		     controller->state == ROBOT_STATE_SEARCH_BALL)) {
+			controller->ci_pick_park = pick_park_frame;
+		}
 		controller->robot_ci_mode = true;
 	}
 
@@ -590,6 +662,49 @@ void robot_controller_process_perception(
 	}
 }
 
+static void ci_park_feedback_tick(struct robot_controller *controller, int64_t now_ms)
+{
+	uint16_t observed[FEETECH_ARM_COUNT];
+	uint8_t gripper_status = 0U;
+	const int64_t read_started_ms = k_uptime_get();
+	const int result = feetech_read_arm(controller->bus, observed, &gripper_status);
+	if (result != 0) {
+		fault(controller, "ci-park-feedback", result);
+		return;
+	}
+	const int64_t elapsed_ms = now_ms - controller->motion.started_ms +
+		(k_uptime_get() - read_started_ms);
+	if (elapsed_ms >= CI_PARK_TIMEOUT_MS) {
+		fault(controller, "ci-park-timeout", -ETIMEDOUT);
+		return;
+	}
+
+	for (size_t axis = 0; axis < FEETECH_ARM_COUNT - 1U; ++axis) {
+		const uint16_t goal = controller->motion.target[axis];
+		const uint16_t tolerance = controller->config.ci_park_tolerance[axis];
+		if (abs((int)observed[axis] - (int)goal) > (int)tolerance) {
+			printk("ZEPHYR_CI_PARK_OUTSIDE id=%u goal=%u actual=%u tolerance=%u elapsed_ms=%lld\n",
+			       (unsigned int)axis + 1U, goal, observed[axis], tolerance,
+			       (long long)elapsed_ms);
+			controller->ci_park_samples = 0U;
+			return;
+		}
+	}
+
+	if (++controller->ci_park_samples == CI_PARK_STABLE_SAMPLES) {
+		printk("ZEPHYR_CI_PARK_PASS elapsed_ms=%lld samples=%u actual=%u,%u,%u,%u,%u\n",
+		       (long long)elapsed_ms, controller->ci_park_samples,
+		       observed[0], observed[1], observed[2], observed[3], observed[4]);
+		if (controller->ci_pick_park) {
+			controller->ci_checks |= ROBOT_CONTROL_CHECK_PARK;
+			set_state(controller, ROBOT_STATE_CI_WHEELS);
+			wheel_stage_begin(controller, 4U, k_uptime_get());
+		} else {
+			set_state(controller, ROBOT_STATE_TEST_COMPLETE);
+		}
+	}
+}
+
 void robot_controller_arm_tick(struct robot_controller *controller,
 			       int64_t now_ms)
 {
@@ -597,9 +712,14 @@ void robot_controller_arm_tick(struct robot_controller *controller,
 		command_wheels(controller, 0, 0, "FAULT_HOLD_STOP");
 		return;
 	}
+	if (controller->state == ROBOT_STATE_CI_PARK &&
+	    now_ms - controller->motion.started_ms >= CI_PARK_TIMEOUT_MS) {
+		fault(controller, "ci-park-timeout", -ETIMEDOUT);
+		return;
+	}
 	if (controller->motion.active) {
 		const int result = motion_tick(controller, now_ms);
-		if (result > 0) {
+		if (result > 0 && controller->state != ROBOT_STATE_CI_PARK) {
 			advance_motion(controller, now_ms);
 		}
 		return;
@@ -607,6 +727,9 @@ void robot_controller_arm_tick(struct robot_controller *controller,
 	switch (controller->state) {
 	case ROBOT_STATE_CI_WHEELS:
 		wheel_feedback_tick(controller, now_ms);
+		break;
+	case ROBOT_STATE_CI_PARK:
+		ci_park_feedback_tick(controller, now_ms);
 		break;
 	case ROBOT_STATE_PICK_VERIFY:
 		verify_pick(controller);
@@ -669,8 +792,12 @@ void robot_controller_control_result(
 	} else if (controller->state == ROBOT_STATE_FAULT || controller->fault_code != 0) {
 		response->status = ROBOT_CONTROL_STATUS_FAILED;
 	} else if (controller->robot_ci_mode && controller->state == ROBOT_STATE_TEST_COMPLETE &&
-		   controller->completed_cycles > 0 && !controller->motion.active &&
-		   controller->ci_checks == ROBOT_CONTROL_CHECKS_REQUIRED &&
+		   !controller->motion.active &&
+		   (controller->ci_pick_park ?
+		    (controller->completed_cycles == 0 &&
+		     controller->ci_checks == ROBOT_CONTROL_CHECKS_PICK_PARK) :
+		    (controller->completed_cycles > 0 &&
+		     controller->ci_checks == ROBOT_CONTROL_CHECKS_REQUIRED)) &&
 		   controller->wheel_command_valid && controller->last_left == 0 &&
 		   controller->last_right == 0) {
 		response->status = ROBOT_CONFIG_STATUS_OK;

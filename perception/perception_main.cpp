@@ -5,11 +5,10 @@
 #include "detect/detect.hpp"
 #include "logger.hpp"
 #include "protocol/robot_runtime_config_v1.h"
-#include "robot/ivc_publish_retry.hpp"
 #include "robot/ivc_reply_policy.hpp"
 #include "robot/lekiwi_runtime_config.hpp"
 
-#include <axivc/axivc.h>
+#include <ivshmem.h>
 
 #include <algorithm>
 #include <atomic>
@@ -34,16 +33,15 @@ constexpr int kFrameHeight = 480;
 constexpr size_t kMjpegCapacity = 1024 * 1024;
 constexpr int kIvcRetryCount = 5;
 constexpr useconds_t kIvcRetryDelayUs = 1000;
-constexpr int kIvcPublishRetryCount = 50;
-constexpr useconds_t kIvcPublishRetryDelayUs = 100000;
-constexpr uint64_t kDefaultIvcChannelKey = 0x49564301ULL;
-constexpr size_t kDefaultIvcChannelSize = 64 * 1024;
+constexpr uint16_t kControlPeer = 1;
 // Keep crash-reproduction progress visible in the host-side serial capture.
 // At roughly 25-30 FPS this emits one sampled stage trace per second.
 constexpr uint64_t kDebugTraceEveryResults = 30;
 constexpr uint64_t kSlowIvcWriteMs = 20;
 constexpr uint64_t kRobotCiPerceptionMs = 20000;
 constexpr uint64_t kRobotCiTotalMs = 62000;
+constexpr uint64_t kRobotCiPickReadyMs = 5000;
+constexpr uint64_t kRobotCiPickParkTimeoutMs = 24000;
 constexpr int kConfigAckTimeoutMs = 1000;
 constexpr int kConfigBeginAckTimeoutMs = 90000;
 constexpr int kConfigRetryCount = 3;
@@ -77,10 +75,10 @@ const char* diag_stage_name(DiagStage stage) {
     return "unknown";
 }
 
-static_assert(sizeof(perception::PerceptionResultV2) == 48,
-              "PerceptionResultV2 must exactly fill the AxVisor IVC slot");
-static_assert(sizeof(robot_config_message_v1) == 48,
-              "Robot configuration message must exactly fill one AxVisor IVC slot");
+static_assert(sizeof(perception::PerceptionResultV2) == IVSHMEM_MAX_RECORD_BYTES,
+              "PerceptionResultV2 must exactly fill the IVSHMEM record");
+static_assert(sizeof(robot_config_message_v1) == IVSHMEM_MAX_RECORD_BYTES,
+              "Robot configuration message must exactly fill one IVSHMEM record");
 
 uint64_t monotonic_ms();
 
@@ -88,7 +86,7 @@ class IvcPublisher {
 public:
     IvcPublisher() = default;
     ~IvcPublisher() {
-        if (channel_ != nullptr) axivc_close(channel_);
+        if (channel_ != nullptr) ivshmem_close(channel_);
     }
 
     IvcPublisher(const IvcPublisher&) = delete;
@@ -97,31 +95,17 @@ public:
     int close() {
         auto* channel = channel_;
         channel_ = nullptr;
-        return channel ? axivc_close(channel) : 0;
+        return channel ? ivshmem_close(channel) : 0;
     }
 
     uint32_t session_id() const { return session_id_; }
 
-    bool open_channel(uint64_t key, size_t channel_size) {
-        int attempts = 0;
-        int last_error = 0;
-        channel_ = retry_ivc_publish(
-            [&]() { return axivc_publish(key, channel_size); },
-            []() { usleep(kIvcPublishRetryDelayUs); },
-            kIvcPublishRetryCount, attempts, last_error);
-        if (channel_ == nullptr) {
-            errno = last_error;
-            LOGE("Failed to publish AxVisor IVC channel key=0x%llx size=%zu "
-                 "attempts=%d: %s",
-                 static_cast<unsigned long long>(key), channel_size,
-                 attempts,
-                 std::strerror(errno));
+    bool open_channel() {
+        const int status = ivshmem_open_peer(kControlPeer, &channel_);
+        if (status != 0) {
+            LOGE("Failed to open IVSHMEM peer %u: %s (%d)",
+                 kControlPeer, std::strerror(-status), status);
             return false;
-        }
-        if (attempts > 1) {
-            std::printf("AXIVC_PUBLISH_RETRY_PASS attempts=%d key=0x%llx\n",
-                        attempts, static_cast<unsigned long long>(key));
-            std::fflush(stdout);
         }
         return true;
     }
@@ -130,18 +114,16 @@ public:
         dropped = false;
         for (int attempt = 0; attempt < kIvcRetryCount; ++attempt) {
             const int status =
-                axivc_send(channel_, &result, sizeof(result), 0);
+                ivshmem_send(channel_, &result, sizeof(result), 0);
             if (status == 0) return true;
-            // The current SDK returns ETIMEDOUT after a non-blocking send to a
-            // full ring, while some backends return EAGAIN.  Both mean that
-            // this perception frame can be retried briefly and then dropped.
+            // Retry briefly when the peer cannot accept another frame.
             if (status == -EAGAIN || status == -ETIMEDOUT) {
                 usleep(kIvcRetryDelayUs);
                 continue;
             }
             LOGE("AxVisor IVC send failed at seq=%llu: %s (%d)",
                  static_cast<unsigned long long>(result.sequence),
-                 axivc_strerror(status), status);
+                 std::strerror(-status), status);
             return false;
         }
 
@@ -149,12 +131,13 @@ public:
         return true;
     }
 
-    bool sync_config(const robot_runtime_config_v1& config) {
+    bool sync_config(const robot_runtime_config_v2& config) {
+        const size_t size = config.base.size;
         const auto* bytes = reinterpret_cast<const uint8_t*>(&config);
         const uint16_t chunk_count = static_cast<uint16_t>(
-            (sizeof(config) + ROBOT_CONFIG_CHUNK_PAYLOAD_SIZE - 1U) /
+            (size + ROBOT_CONFIG_CHUNK_PAYLOAD_SIZE - 1U) /
             ROBOT_CONFIG_CHUNK_PAYLOAD_SIZE);
-        const uint32_t crc = robot_config_crc32(&config, sizeof(config));
+        const uint32_t crc = robot_config_crc32(&config, size);
         uint32_t session = 0;
         ssize_t random_size;
         do {
@@ -170,16 +153,16 @@ public:
 
         robot_config_message_v1 message{};
         initialize_config_message(message, ROBOT_CONFIG_BEGIN, session,
-                                  chunk_count, crc);
+                                  chunk_count, crc, config.base.size);
         if (!exchange_config_message(message, ROBOT_CONFIG_ACK, 0U)) return false;
 
         for (uint16_t chunk = 0; chunk < chunk_count; ++chunk) {
             initialize_config_message(message, ROBOT_CONFIG_CHUNK, session,
-                                      chunk_count, crc);
+                                      chunk_count, crc, config.base.size);
             message.chunk_index = chunk;
             const size_t offset = static_cast<size_t>(chunk) *
                                   ROBOT_CONFIG_CHUNK_PAYLOAD_SIZE;
-            const size_t remaining = sizeof(config) - offset;
+            const size_t remaining = size - offset;
             message.payload_size = static_cast<uint16_t>(std::min(
                 remaining, static_cast<size_t>(ROBOT_CONFIG_CHUNK_PAYLOAD_SIZE)));
             std::memcpy(message.payload, bytes + offset, message.payload_size);
@@ -190,7 +173,7 @@ public:
         }
 
         initialize_config_message(message, ROBOT_CONFIG_COMMIT, session,
-                                  chunk_count, crc);
+                                  chunk_count, crc, config.base.size);
         message.chunk_index = chunk_count;
         if (!exchange_config_message(message, ROBOT_CONFIG_APPLIED,
                                      chunk_count)) {
@@ -198,16 +181,19 @@ public:
         }
         std::printf("ROBOT_CONFIG_APPLIED session=%u chunks=%u crc=0x%08x\n",
                     session, chunk_count, crc);
-        std::printf("AXIVC_BIDIRECTIONAL_PASS tx=%u rx=%u\n",
+        std::printf("IVSHMEM_BIDIRECTIONAL_PASS tx=%u rx=%u\n",
                     static_cast<unsigned>(chunk_count + 2U),
                     static_cast<unsigned>(chunk_count + 2U));
         std::fflush(stdout);
         return true;
     }
 
-    bool wait_control_complete(const perception::PerceptionResultV2& last) {
-        const uint64_t deadline = monotonic_ms() + 10000;
-        std::printf("ROBOT_CONTROL_WAIT session=%u timeout_ms=10000\n", session_id_);
+    bool wait_control_complete(const perception::PerceptionResultV2& last,
+                               bool pick_park, uint32_t expected_checks) {
+        const uint64_t timeout_ms = pick_park ? kRobotCiPickParkTimeoutMs : 10000;
+        const uint64_t deadline = monotonic_ms() + timeout_ms;
+        std::printf("ROBOT_CONTROL_WAIT session=%u timeout_ms=%llu\n", session_id_,
+                    static_cast<unsigned long long>(timeout_ms));
         std::fflush(stdout);
         robot_config_message_v1 query{};
         initialize_config_message(query, ROBOT_CONTROL_FINISH, session_id_, 0, config_crc_);
@@ -216,13 +202,12 @@ public:
             bool dropped = false;
             ++heartbeat.sequence;
             if (!send(heartbeat, dropped) || dropped) return false;
-            const int sent = axivc_send(channel_, &query, sizeof(query), 0);
+            const int sent = ivshmem_send(channel_, &query, sizeof(query), 0);
             if (sent != 0 && sent != -EAGAIN && sent != -ETIMEDOUT) return false;
             robot_config_message_v1 reply{};
-            size_t size = 0;
-            const int received = axivc_recv(channel_, &reply, sizeof(reply), &size, 100);
+            const int received = ivshmem_recv(channel_, &reply, sizeof(reply), 100);
             if (received == -ETIMEDOUT || received == -EAGAIN) continue;
-            if (received != 0 || size != sizeof(reply) ||
+            if (received != static_cast<int>(sizeof(reply)) ||
                 reply.magic != ROBOT_CONFIG_MESSAGE_MAGIC ||
                 reply.version != ROBOT_CONFIG_MESSAGE_VERSION) return false;
             if (reply.session_id != session_id_) continue;
@@ -235,8 +220,10 @@ public:
                 usleep(50000);
                 continue;
             }
+            const bool cycles_match =
+                pick_park ? result.completed_cycles == 0 : result.completed_cycles > 0;
             if (reply.status != ROBOT_CONFIG_STATUS_OK || result.error_code != 0 ||
-                result.completed_cycles == 0 || result.checks != ROBOT_CONTROL_CHECKS_REQUIRED) {
+                !cycles_match || result.checks != expected_checks) {
                 LOGE("Robot control failed session=%u status=%u state=%u error=%d",
                      session_id_, reply.status, result.controller_state, result.error_code);
                 return false;
@@ -253,14 +240,15 @@ public:
 private:
     static void initialize_config_message(robot_config_message_v1& message,
                                           uint8_t type, uint32_t session,
-                                          uint16_t chunk_count, uint32_t crc) {
+                                          uint16_t chunk_count, uint32_t crc,
+                                          uint16_t config_size = sizeof(robot_runtime_config_v1)) {
         std::memset(&message, 0, sizeof(message));
         message.magic = ROBOT_CONFIG_MESSAGE_MAGIC;
         message.version = ROBOT_CONFIG_MESSAGE_VERSION;
         message.type = type;
         message.session_id = session;
         message.chunk_count = chunk_count;
-        message.config_size = sizeof(robot_runtime_config_v1);
+        message.config_size = config_size;
         message.config_crc32 = crc;
     }
 
@@ -274,22 +262,21 @@ private:
         while (!g_stop.load() && monotonic_ms() < deadline) {
             if (monotonic_ms() >= resend_at) {
                 ++attempt;
-                const int send_status = axivc_send(channel_, &message, sizeof(message), 0);
+                const int send_status = ivshmem_send(channel_, &message, sizeof(message), 0);
                 if (send_status != 0 && send_status != -EAGAIN && send_status != -ETIMEDOUT) {
                     LOGE("Robot config send failed type=%u chunk=%u attempt=%d: %s (%d)",
                          message.type, message.chunk_index, attempt,
-                         axivc_strerror(send_status), send_status);
+                         std::strerror(-send_status), send_status);
                     return false;
                 }
                 resend_at = monotonic_ms() + 1000;
             }
 
             robot_config_message_v1 response{};
-            size_t response_size = 0;
             const uint64_t now = monotonic_ms();
             if (now >= deadline) break;
-            const int recv_status = axivc_recv(
-                channel_, &response, sizeof(response), &response_size,
+            const int recv_status = ivshmem_recv(
+                channel_, &response, sizeof(response),
                 static_cast<int>(std::min<uint64_t>(1000, deadline - now)));
             if (recv_status == -ETIMEDOUT || recv_status == -EAGAIN) {
                 if (attempt == 1 || attempt % 5 == 0) {
@@ -299,15 +286,15 @@ private:
                 }
                 continue;
             }
-            if (recv_status != 0) return false;
-            const auto verdict = config_reply_policy(response, response_size, message,
+            if (recv_status < 0) return false;
+            const auto verdict = config_reply_policy(response, static_cast<size_t>(recv_status), message,
                                                      expected_type, expected_next);
             if (verdict == IvcReply::Ignore) continue;
             if (verdict == IvcReply::Reject) {
                 LOGE("Robot config ACK invalid type=%u chunk=%u response_type=%u "
                      "status=%u next=%u size=%zu",
                      message.type, message.chunk_index, response.type,
-                     response.status, response.chunk_count, response_size);
+                     response.status, response.chunk_count, static_cast<size_t>(recv_status));
                 return false;
             }
             std::printf("ROBOT_CONFIG_ACK type=%u chunk=%u next=%u attempt=%d\n",
@@ -321,7 +308,7 @@ private:
         return false;
     }
 
-    axivc_channel_t* channel_ = nullptr;
+    struct ivshmem* channel_ = nullptr;
     uint32_t session_id_ = 0;
     uint32_t config_crc_ = 0;
 };
@@ -365,34 +352,24 @@ bool parse_positive_double(const char* value, double& output) {
     return true;
 }
 
-bool parse_u64(const char* value, uint64_t& output) {
-    errno = 0;
-    char* end = nullptr;
-    const unsigned long long parsed = std::strtoull(value, &end, 0);
-    if (errno != 0 || end == value || *end != '\0') return false;
-    output = static_cast<uint64_t>(parsed);
-    return true;
-}
-
 void usage(const char* program) {
     std::fprintf(
         stderr,
         "Usage: %s <model.rknn> [uvc-index] [--max-results N] [--report-every N]\n"
         "       [--status-every N] [--pipeline-heartbeat 0|1] [--profile-pipeline]\n"
-        "       [--transport stdout|ivc] [--ivc-key KEY] [--ivc-size BYTES]\n"
+        "       [--transport stdout|ivc]\n"
         "       [--calibration FILE] [--pick-config FILE]\n"
-        "       [--robot-ci-once] [--min-fps N]\n"
+        "       [--robot-ci-once [--pick-park] [--min-fps N] | --robot-demo-once]\n"
         "  --max-results 0 keeps the perception loop running (default).\n"
         "  --report-every N emits one result per N inferences (default 1).\n"
         "  --status-every N prints rate and the latest detection in one status\n"
         "    line every N emitted results; 0 disables it (default 60).\n"
         "  --pipeline-heartbeat 1 prints a pipeline diagnostic every second;\n"
         "    0 disables the diagnostic thread (default 0).\n"
-        "  --transport ivc publishes each result through the AXIVC SDK.\n"
-        "  --ivc-key KEY selects the channel key (default 0x49564301).\n"
-        "  --ivc-size BYTES selects the channel size (default 65536).\n"
+        "  --transport ivc publishes each result through IVSHMEM.\n"
         "  --robot-ci-once measures real perception for 20 seconds, then\n"
         "    publishes a deterministic raised-wheel pick/place validation.\n"
+        "  --pick-park ends robot CI after a simulated pick and verified park.\n"
         "  --min-fps N sets the robot-CI perception threshold (default 15).\n",
         program);
 }
@@ -509,8 +486,9 @@ perception::PerceptionResultV2 make_result(
 }
 
 const char* apply_robot_ci_scene(perception::PerceptionResultV2& result,
-                                 uint64_t script_ms) {
+                                 uint64_t script_ms, bool pick_park) {
     result.flags = perception::kRobotCi;
+    if (pick_park) result.flags |= PERCEPTION_ROBOT_CI_PICK_PARK;
     result.confidence_milli = 1000;
     result.center_x = kFrameWidth / 2;
     result.center_y = kFrameHeight / 2;
@@ -534,7 +512,7 @@ const char* apply_robot_ci_scene(perception::PerceptionResultV2& result,
         return "ball-right";
     }
     if (script_ms < 4000) return "ball-forward";
-    if (script_ms < 5000) {
+    if (script_ms < kRobotCiPickReadyMs) {
         result.box_width = 180;
         result.box_height = 180;
         return "ball-reverse";
@@ -542,7 +520,7 @@ const char* apply_robot_ci_scene(perception::PerceptionResultV2& result,
 
     result.box_width = 155;
     result.box_height = 155;
-    if (script_ms < 19000) return "ball-ready-arm-pick";
+    if (pick_park || script_ms < 19000) return "ball-ready-arm-pick";
 
     result.flags &= static_cast<uint16_t>(~perception::kTargetVisible);
     if (script_ms < 20000) return "bucket-missing";
@@ -584,12 +562,12 @@ int main(int argc, char** argv) {
     int pipeline_heartbeat = 0;
     bool profile_pipeline = false;
     bool robot_ci_once = false;
+    bool robot_demo_once = false;
+    bool ci_pick_park = false;
     double robot_ci_min_fps = 15.0;
     std::string transport = "stdout";
-    uint64_t ivc_key = kDefaultIvcChannelKey;
-    uint64_t ivc_size = kDefaultIvcChannelSize;
     std::string calibration_path = "config/lekiwi_calibration.json";
-    std::string pick_config_path = "config/lekiwi_pick_config.txt";
+    const char* pick_config_path = nullptr;
     int argument = 2;
     if (argument < argc && argv[argument][0] != '-') {
         if (!parse_nonnegative(argv[argument], uvc_index)) {
@@ -636,24 +614,14 @@ int main(int argc, char** argv) {
                 return 2;
             }
             argument += 2;
-        } else if (std::strcmp(argv[argument], "--ivc-key") == 0 &&
-                   argument + 1 < argc) {
-            if (!parse_u64(argv[argument + 1], ivc_key)) {
-                LOGE("Invalid --ivc-key value: %s", argv[argument + 1]);
-                return 2;
-            }
-            argument += 2;
-        } else if (std::strcmp(argv[argument], "--ivc-size") == 0 &&
-                   argument + 1 < argc) {
-            if (!parse_u64(argv[argument + 1], ivc_size) ||
-                ivc_size < sizeof(perception::PerceptionResultV2) ||
-                ivc_size > static_cast<uint64_t>(SIZE_MAX)) {
-                LOGE("Invalid --ivc-size value: %s", argv[argument + 1]);
-                return 2;
-            }
-            argument += 2;
         } else if (std::strcmp(argv[argument], "--robot-ci-once") == 0) {
             robot_ci_once = true;
+            ++argument;
+        } else if (std::strcmp(argv[argument], "--robot-demo-once") == 0) {
+            robot_demo_once = true;
+            ++argument;
+        } else if (std::strcmp(argv[argument], "--pick-park") == 0) {
+            ci_pick_park = true;
             ++argument;
         } else if (std::strcmp(argv[argument], "--min-fps") == 0 && argument + 1 < argc) {
             if (!parse_positive_double(argv[argument + 1], robot_ci_min_fps)) {
@@ -676,20 +644,39 @@ int main(int argc, char** argv) {
         }
     }
 
+    if (ci_pick_park && (!robot_ci_once || robot_demo_once || transport != "ivc")) {
+        LOGE("--pick-park requires --robot-ci-once with --transport ivc");
+        return 2;
+    }
+    const uint32_t expected_checks = ci_pick_park ?
+        ROBOT_CONTROL_CHECKS_PICK_PARK : ROBOT_CONTROL_CHECKS_REQUIRED;
+    if (pick_config_path == nullptr) {
+        pick_config_path = ci_pick_park ?
+            "config/lekiwi_pick_park_config.txt" : "config/lekiwi_pick_config.txt";
+    }
+    if (robot_demo_once) {
+        robot_ci_once = true;
+        robot_ci_min_fps = 0.0;
+    }
+
     std::signal(SIGINT, signal_handler);
     std::signal(SIGTERM, signal_handler);
 
     IvcPublisher ivc;
     if (transport == "ivc") {
-        robot_runtime_config_v1 runtime_config{};
+        robot_runtime_config_v2 runtime_config{};
         std::string config_error;
-        if (!build_lekiwi_runtime_config(calibration_path, pick_config_path,
-                                         runtime_config, config_error)) {
+        const bool config_built = ci_pick_park ?
+            build_lekiwi_ci_park_config(calibration_path, pick_config_path,
+                                       runtime_config, config_error) :
+            build_lekiwi_runtime_config(calibration_path, pick_config_path,
+                                        runtime_config.base, config_error);
+        if (!config_built) {
             LOGE("Failed to build robot runtime configuration: %s",
                  config_error.c_str());
             return 1;
         }
-        if (!ivc.open_channel(ivc_key, static_cast<size_t>(ivc_size)) ||
+        if (!ivc.open_channel() ||
             !ivc.sync_config(runtime_config)) {
             return 1;
         }
@@ -779,6 +766,7 @@ int main(int argc, char** argv) {
     int rate_window_started_results = 0;
     perception::PerceptionResultV2 latest_result{};
     bool has_latest_result = false;
+    bool ball_seen = false;
     uint64_t timing[9]{};
     uint64_t max_frame_us = 0;
     uint64_t max_capture_us = 0;
@@ -941,17 +929,27 @@ int main(int argc, char** argv) {
         if (profile_pipeline) timing[7] += monotonic_us() - bucket_started_us;
         perception::PerceptionResultV2 result =
             make_result(inference_sequence, detections, bucket);
+        if (robot_ci_once && !ball_seen && (result.flags & perception::kTargetVisible)) {
+            ball_seen = true;
+            std::printf("STARRY_ROBOT_BALL_SEEN ball_seen=1 seq=%llu\n",
+                        static_cast<unsigned long long>(result.sequence));
+            std::fflush(stdout);
+        }
         latest_result = result;
         has_latest_result = true;
-        if (robot_ci_once && elapsed_ms >= kRobotCiPerceptionMs) {
+        if (robot_ci_once && elapsed_ms >= kRobotCiPerceptionMs &&
+            (!ci_pick_park || robot_ci_perf_passed)) {
             const char* phase = apply_robot_ci_scene(
-                result, elapsed_ms - kRobotCiPerceptionMs);
+                result, elapsed_ms - kRobotCiPerceptionMs, ci_pick_park);
             if (robot_ci_phase != phase) {
                 robot_ci_phase = phase;
                 std::printf("STARRY_ROBOT_CI_PHASE name=%s elapsed_ms=%llu\n",
                             phase, static_cast<unsigned long long>(elapsed_ms));
                 std::fflush(stdout);
             }
+        } else if (ci_pick_park) {
+            // Measure the existing capture-to-IVSHMEM path with the robot stationary.
+            result.flags |= PERCEPTION_ROBOT_CI_PICK_PARK;
         }
         const uint64_t emitted_index = static_cast<uint64_t>(emitted) + 1U;
         const bool debug_trace =
@@ -1002,13 +1000,16 @@ int main(int argc, char** argv) {
         }
         ++emitted;
         maybe_report_status(monotonic_ms());
-        if (robot_ci_once && elapsed_ms >= kRobotCiTotalMs) {
-            if (!ivc.wait_control_complete(result)) {
+        const bool ready_to_finish = ci_pick_park ?
+            robot_ci_perf_passed && elapsed_ms >= kRobotCiPerceptionMs + kRobotCiPickReadyMs :
+            elapsed_ms >= kRobotCiTotalMs;
+        if (robot_ci_once && ready_to_finish) {
+            if (!ivc.wait_control_complete(result, ci_pick_park, expected_checks)) {
                 transport_failed = true;
                 break;
             }
             robot_ci_complete = true;
-            robot_ci_duration_ms = elapsed_ms;
+            robot_ci_duration_ms = ci_pick_park ? monotonic_ms() - started_ms : elapsed_ms;
             break;
         }
     }
@@ -1041,7 +1042,7 @@ int main(int argc, char** argv) {
         std::printf("DUAL_PICK_APPLICATION_PASS session=%u checks=%u perf_windows=%u "
                     "min_fps=%.2f duration_ms=%llu cleanup=1 ivc_dropped=0 "
                     "capture_dropped=%u decode_dropped=%u\n",
-                    ivc.session_id(), ROBOT_CONTROL_CHECKS_REQUIRED, perf_windows,
+                    ivc.session_id(), expected_checks, perf_windows,
                     robot_ci_min_fps, static_cast<unsigned long long>(robot_ci_duration_ms),
                     capture_failures, decode_failures);
         if (std::fflush(stdout) != 0) return 1;

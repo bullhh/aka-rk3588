@@ -5,20 +5,23 @@
 
 #include <cassert>
 #include <cstring>
+#include <fstream>
 #include <iostream>
+#include <unistd.h>
 #include <string>
 
 namespace {
 
 robot_config_message_v1 make_message(uint8_t type, uint32_t session,
-                                     uint16_t chunks, uint32_t crc) {
+                                     uint16_t chunks, uint32_t crc,
+                                     uint16_t size = sizeof(robot_runtime_config_v1)) {
     robot_config_message_v1 message{};
     message.magic = ROBOT_CONFIG_MESSAGE_MAGIC;
     message.version = ROBOT_CONFIG_MESSAGE_VERSION;
     message.type = type;
     message.session_id = session;
     message.chunk_count = chunks;
-    message.config_size = sizeof(robot_runtime_config_v1);
+    message.config_size = size;
     message.config_crc32 = crc;
     return message;
 }
@@ -81,7 +84,7 @@ int main() {
     assert(config_reply_policy(reply, 1, request, ROBOT_CONFIG_ACK, 3) == IvcReply::Reject);
     robot_config_receiver receiver{};
     robot_config_receiver_init(&receiver);
-    robot_runtime_config_v1 applied_config{};
+    robot_runtime_config_v2 applied_config{};
     robot_config_message_v1 response{};
     bool applied = false;
 
@@ -123,7 +126,7 @@ int main() {
                                  &applied_config, &applied);
     expect_response(response, ROBOT_CONFIG_APPLIED, chunks);
     assert(applied);
-    assert(std::memcmp(&config, &applied_config, sizeof(config)) == 0);
+    assert(std::memcmp(&config, &applied_config.base, sizeof(config)) == 0);
     assert(receiver.receiving);
     assert(receiver.applied_session_id == 0U);
 
@@ -146,6 +149,58 @@ int main() {
                                  &applied_config, &applied);
     expect_response(response, ROBOT_CONFIG_APPLIED, chunks);
     assert(!applied);
+
+    robot_runtime_config_v2 ci_config{};
+    const auto calibration = root + "/config/lekiwi_calibration.json";
+    const auto pick_config = root + "/config/lekiwi_pick_config.txt";
+    assert(!build_lekiwi_ci_park_config(calibration, pick_config, ci_config, error));
+    assert(error.find("ci_park_id1") != std::string::npos);
+
+    char temp_path[] = "/tmp/aka-ci-park-config-XXXXXX";
+    const int temp_fd = mkstemp(temp_path);
+    assert(temp_fd >= 0);
+    close(temp_fd);
+    {
+        std::ofstream temp_config(temp_path);
+        temp_config << std::ifstream(pick_config).rdbuf() << '\n'
+                    << "ci_park_id1_deg=0\nci_park_id2_raw=1699\nci_park_id3_deg=27.69\n"
+                    << "ci_park_id4_deg=80\nci_park_id5_deg=0\nci_park_id2_tolerance_raw=280\n";
+    }
+    assert(build_lekiwi_ci_park_config(calibration, temp_path, ci_config, error));
+    unlink(temp_path);
+    assert(ci_config.base.version == ROBOT_RUNTIME_CONFIG_VERSION_CI_PARK);
+    assert(ci_config.base.size == sizeof(ci_config));
+    assert(std::memcmp(ci_config.base.poses, expected_poses, sizeof(expected_poses)) == 0);
+    assert(std::memcmp(ci_config.ci_park_pose, expected_poses[ROBOT_POSE_HOME_CLOSED],
+                       sizeof(ci_config.ci_park_pose)) == 0);
+    assert(ci_config.ci_park_tolerance[0] == 220U);
+    assert(ci_config.ci_park_tolerance[1] == 280U);
+
+    const auto* ci_bytes = reinterpret_cast<const uint8_t*>(&ci_config);
+    const uint32_t ci_crc = robot_config_crc32(ci_bytes, sizeof(ci_config));
+    const uint16_t ci_chunks = (sizeof(ci_config) + ROBOT_CONFIG_CHUNK_PAYLOAD_SIZE - 1U) /
+                               ROBOT_CONFIG_CHUNK_PAYLOAD_SIZE;
+    auto ci_message = make_message(ROBOT_CONFIG_BEGIN, session + 1U, ci_chunks,
+                                   ci_crc, sizeof(ci_config));
+    robot_config_receiver_handle(&receiver, &ci_message, &response, &applied_config, &applied);
+    expect_response(response, ROBOT_CONFIG_ACK, 0U);
+    for (uint16_t chunk = 0; chunk < ci_chunks; ++chunk) {
+        const size_t offset = chunk * ROBOT_CONFIG_CHUNK_PAYLOAD_SIZE;
+        ci_message.type = ROBOT_CONFIG_CHUNK;
+        ci_message.chunk_index = chunk;
+        ci_message.payload_size = std::min(sizeof(ci_config) - offset,
+                                           static_cast<size_t>(ROBOT_CONFIG_CHUNK_PAYLOAD_SIZE));
+        std::memcpy(ci_message.payload, ci_bytes + offset, ci_message.payload_size);
+        robot_config_receiver_handle(&receiver, &ci_message, &response, &applied_config, &applied);
+        expect_response(response, ROBOT_CONFIG_ACK, chunk + 1U);
+    }
+    ci_message.type = ROBOT_CONFIG_COMMIT;
+    ci_message.chunk_index = ci_chunks;
+    ci_message.payload_size = 0U;
+    robot_config_receiver_handle(&receiver, &ci_message, &response, &applied_config, &applied);
+    expect_response(response, ROBOT_CONFIG_APPLIED, ci_chunks);
+    assert(applied);
+    assert(std::memcmp(&ci_config, &applied_config, sizeof(ci_config)) == 0);
 
     std::cout << "robot runtime config PASS chunks=" << chunks
               << " crc=0x" << std::hex << crc << std::dec << '\n';

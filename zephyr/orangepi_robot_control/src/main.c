@@ -11,6 +11,8 @@
 #include <zephyr/drivers/uart.h>
 #include <zephyr/kernel.h>
 #include <zephyr/logging/log.h>
+#include <zephyr/shell/shell.h>
+#include <zephyr/sys/atomic.h>
 #include <zephyr/sys/printk.h>
 #include <zephyr/sys/util.h>
 
@@ -46,11 +48,11 @@ BUILD_ASSERT(sizeof(struct robot_config_message_v1) == 48U);
 
 static int receive_initial_config(struct robot_ivc *ivc,
 				  struct robot_config_receiver *receiver,
-				  struct robot_runtime_config_v1 *config)
+				  struct robot_runtime_config_v2 *config)
 {
 	uint64_t idle_polls = 0U;
 
-	printk("ZEPHYR_ROBOT_CONFIG_WAIT source=axvisor-ivc\n");
+	printk("ZEPHYR_ROBOT_CONFIG_WAIT source=axvisor-ivshmem\n");
 	for (;;) {
 		struct robot_config_message_v1 message = {0};
 		struct robot_config_message_v1 response = {0};
@@ -96,7 +98,7 @@ static int receive_initial_config(struct robot_ivc *ivc,
 			printk("ZEPHYR_ROBOT_CONFIG_APPLIED session=%u chunks=%u "
 			       "crc=0x%08x speed_level=%u\n", response.session_id,
 			       response.chunk_count, response.config_crc32,
-			       config->motion_speed_level);
+			       config->base.motion_speed_level);
 			return 0;
 		} else {
 			printk("ZEPHYR_ROBOT_CONFIG_ACK session=%u chunk=%u "
@@ -167,12 +169,12 @@ static bool valid_result(const struct perception_result_v2 *result)
 	       result->frame_width > 0U && result->frame_height > 0U;
 }
 
-int main(void)
+static int robot_control_run(void)
 {
 	struct feetech_bus bus = {0};
 	struct robot_ivc ivc = {0};
 	struct robot_config_receiver config_receiver;
-	struct robot_runtime_config_v1 runtime_config;
+	struct robot_runtime_config_v2 runtime_config;
 	uint16_t initial_arm[FEETECH_ARM_COUNT];
 	uint64_t received = 0U;
 	uint64_t processed = 0U;
@@ -185,7 +187,7 @@ int main(void)
 	uint64_t status_window_started_processed = 0U;
 	int status;
 
-	printk("ZEPHYR_ROBOT_CONTROL_START protocol=2 source=axvisor-ivc uart=uart6\n");
+	printk("ZEPHYR_ROBOT_CONTROL_START protocol=2 source=axvisor-ivshmem uart=uart6\n");
 	printk("ZEPHYR_TIMER_READY driver=arm_arch_timer tick_hz=%u\n",
 	       CONFIG_SYS_CLOCK_TICKS_PER_SEC);
 	printk("ZEPHYR_ROBOT_CONTROL_WAIT settle_ms=%u\n", STARTUP_SETTLE_MS);
@@ -227,10 +229,10 @@ int main(void)
 		printk("ZEPHYR_ROBOT_CONTROL_FAILED reason=arm-config status=%d\n", status);
 		return 1;
 	}
-	status = robot_ivc_subscribe(&ivc);
+	status = robot_ivc_open(&ivc);
 	if (status != 0) {
 		feetech_stop_wheels(&bus, "IVC_FAILED_STOP");
-		printk("ZEPHYR_ROBOT_CONTROL_FAILED reason=ivc-subscribe status=%d\n", status);
+		printk("ZEPHYR_ROBOT_CONTROL_FAILED reason=ivshmem-open status=%d\n", status);
 		return 1;
 	}
 	robot_config_receiver_init(&config_receiver);
@@ -254,7 +256,7 @@ int main(void)
 	next_arm_deadline_ms = k_uptime_get() + ARM_INTERPOLATION_PERIOD_MS;
 	k_timer_start(&arm_timer, K_MSEC(ARM_INTERPOLATION_PERIOD_MS),
 		      K_MSEC(ARM_INTERPOLATION_PERIOD_MS));
-	printk("ZEPHYR_ROBOT_CONTROL_READY source=axvisor-ivc arm_period_ms=%u "
+	printk("ZEPHYR_ROBOT_CONTROL_READY source=axvisor-ivshmem arm_period_ms=%u "
 	       "ivc_poll_ms=%u watchdog_ms=%u watchdog=resettable-one-shot\n",
 	       ARM_INTERPOLATION_PERIOD_MS, IVC_IDLE_POLL_MS,
 	       ROBOT_INPUT_TIMEOUT_MS);
@@ -303,7 +305,7 @@ int main(void)
 					}
 					continue;
 				}
-				struct robot_runtime_config_v1 candidate = {0};
+				struct robot_runtime_config_v2 candidate = {0};
 				bool applied = false;
 				bool ready = true;
 
@@ -349,7 +351,7 @@ int main(void)
 					       "chunks=%u crc=0x%08x speed_level=%u "
 					       "restart=1\n", response.session_id,
 					       response.chunk_count, response.config_crc32,
-					       candidate.motion_speed_level);
+					       candidate.base.motion_speed_level);
 				} else if (response.type == ROBOT_CONFIG_REJECTED) {
 					printk("ZEPHYR_ROBOT_CONFIG_REJECTED session=%u "
 					       "chunk=%u status=%u expected=%u\n",
@@ -465,7 +467,7 @@ int main(void)
 				       transport_disconnected ? "transport-error" : "publisher-idle",
 				       now_ms - controller.last_input_ms);
 				(void)robot_ivc_close(&ivc);
-				status = robot_ivc_subscribe(&ivc);
+				status = robot_ivc_open(&ivc);
 				if (status != 0) {
 					printk("ZEPHYR_ROBOT_CONTROL_FAILED reason=ivc-reconnect "
 					       "status=%d\n", status);
@@ -489,8 +491,7 @@ int main(void)
 					return 1;
 				}
 				printk("ZEPHYR_IVC_RECONNECTED config_crc=0x%08x\n",
-				       robot_config_crc32(&runtime_config,
-						  sizeof(runtime_config)));
+				       config_receiver.applied_crc32);
 				status_window_active = false;
 				continue;
 			}
@@ -519,4 +520,76 @@ int main(void)
 			k_yield();
 		}
 	}
+}
+
+enum robot_control_run_state {
+	ROBOT_RUN_IDLE,
+	ROBOT_RUN_RUNNING,
+	ROBOT_RUN_DONE,
+};
+
+static atomic_t robot_run_state;
+static atomic_t robot_run_result;
+static struct k_thread robot_run_thread;
+K_THREAD_STACK_DEFINE(robot_run_stack, 8192);
+
+static void robot_run_entry(void *p1, void *p2, void *p3)
+{
+	ARG_UNUSED(p1);
+	ARG_UNUSED(p2);
+	ARG_UNUSED(p3);
+	atomic_set(&robot_run_result, robot_control_run());
+	atomic_set(&robot_run_state, ROBOT_RUN_DONE);
+}
+
+static int start_robot_control(void)
+{
+	if (!atomic_cas(&robot_run_state, ROBOT_RUN_IDLE, ROBOT_RUN_RUNNING)) {
+		return -EBUSY;
+	}
+	k_thread_create(&robot_run_thread, robot_run_stack,
+			K_THREAD_STACK_SIZEOF(robot_run_stack), robot_run_entry,
+			NULL, NULL, NULL, K_PRIO_PREEMPT(4), 0, K_NO_WAIT);
+	return 0;
+}
+
+static int cmd_aka_run(const struct shell *sh, size_t argc, char **argv)
+{
+	ARG_UNUSED(argc);
+	ARG_UNUSED(argv);
+	const int status = start_robot_control();
+
+	if (status != 0) {
+		shell_error(sh, "aka run requires a fresh boot");
+		return status;
+	}
+	shell_print(sh, "aka_run=0");
+	return 0;
+}
+
+static int cmd_aka_status(const struct shell *sh, size_t argc, char **argv)
+{
+	static const char *const states[] = { "idle", "running", "done" };
+
+	ARG_UNUSED(argc);
+	ARG_UNUSED(argv);
+	const atomic_val_t state = atomic_get(&robot_run_state);
+	shell_print(sh, "aka_state=%s result=%ld", states[state],
+		    (long)atomic_get(&robot_run_result));
+	return 0;
+}
+
+SHELL_STATIC_SUBCMD_SET_CREATE(aka_commands,
+	SHELL_CMD(run, NULL, "Start the robot controller", cmd_aka_run),
+	SHELL_CMD(status, NULL, "Show controller state", cmd_aka_status),
+	SHELL_SUBCMD_SET_END
+);
+SHELL_CMD_REGISTER(aka, &aka_commands, "AKA robot controller", NULL);
+
+int main(void)
+{
+	if (IS_ENABLED(CONFIG_ROBOT_CONTROL_AUTOSTART)) {
+		return start_robot_control();
+	}
+	return 0;
 }

@@ -35,11 +35,16 @@ void robot_config_make_rejected(
 		      expected_chunk);
 }
 
-static bool valid_runtime_config(const struct robot_runtime_config_v1 *config)
+static bool valid_runtime_config(const struct robot_runtime_config_v2 *candidate,
+				 uint32_t size)
 {
+	const struct robot_runtime_config_v1 *config = &candidate->base;
+	const bool ci_park = size == sizeof(*candidate);
+	const uint16_t version = ci_park ? ROBOT_RUNTIME_CONFIG_VERSION_CI_PARK :
+		ROBOT_RUNTIME_CONFIG_VERSION;
 	if (config->magic != ROBOT_RUNTIME_CONFIG_MAGIC ||
-	    config->version != ROBOT_RUNTIME_CONFIG_VERSION ||
-	    config->size != sizeof(*config) ||
+	    config->version != version ||
+	    config->size != size ||
 	    config->motion_speed_level < 1U || config->motion_speed_level > 4U ||
 	    config->ball_target_size < 50U || config->ball_target_size > 400U ||
 	    config->ball_size_tolerance > 100U ||
@@ -64,6 +69,19 @@ static bool valid_runtime_config(const struct robot_runtime_config_v1 *config)
 		const uint16_t gripper = config->poses[pose][ROBOT_JOINT_COUNT - 1U];
 		if (gripper < config->gripper_range_min ||
 		    gripper > config->gripper_range_max) {
+			return false;
+		}
+	}
+	if (ci_park) {
+		for (size_t axis = 0; axis < ROBOT_JOINT_COUNT - 1U; ++axis) {
+			if (candidate->ci_park_pose[axis] > 4095U ||
+			    candidate->ci_park_tolerance[axis] == 0U ||
+			    candidate->ci_park_tolerance[axis] > 4095U) {
+				return false;
+			}
+		}
+		const uint16_t gripper = candidate->ci_park_pose[ROBOT_JOINT_COUNT - 1U];
+		if (gripper < config->gripper_range_min || gripper > config->gripper_range_max) {
 			return false;
 		}
 	}
@@ -95,7 +113,7 @@ void robot_config_receiver_handle(
 	struct robot_config_receiver *receiver,
 	const struct robot_config_message_v1 *message,
 	struct robot_config_message_v1 *response,
-	struct robot_runtime_config_v1 *output,
+	struct robot_runtime_config_v2 *output,
 	bool *applied)
 {
 	*applied = false;
@@ -109,7 +127,8 @@ void robot_config_receiver_handle(
 
 	if (message->type == ROBOT_CONFIG_BEGIN) {
 		const uint16_t chunks = required_chunks(message->config_size);
-		if (message->config_size != sizeof(struct robot_runtime_config_v1) ||
+		if ((message->config_size != sizeof(struct robot_runtime_config_v1) &&
+		     message->config_size != sizeof(struct robot_runtime_config_v2)) ||
 		    message->chunk_count != chunks || chunks == 0U) {
 			make_response(message, response, ROBOT_CONFIG_REJECTED,
 				      ROBOT_CONFIG_STATUS_INVALID_SIZE, 0U);
@@ -118,6 +137,7 @@ void robot_config_receiver_handle(
 		memset(receiver->bytes, 0, sizeof(receiver->bytes));
 		receiver->session_id = message->session_id;
 		receiver->config_crc32 = message->config_crc32;
+		receiver->config_size = message->config_size;
 		receiver->chunk_count = chunks;
 		receiver->expected_chunk = 0U;
 		receiver->receiving = true;
@@ -157,7 +177,7 @@ void robot_config_receiver_handle(
 		}
 		const size_t offset =
 			(size_t)message->chunk_index * ROBOT_CONFIG_CHUNK_PAYLOAD_SIZE;
-		const size_t remaining = sizeof(receiver->bytes) - offset;
+		const size_t remaining = receiver->config_size - offset;
 		const size_t expected_size =
 			remaining < ROBOT_CONFIG_CHUNK_PAYLOAD_SIZE ? remaining :
 			ROBOT_CONFIG_CHUNK_PAYLOAD_SIZE;
@@ -182,16 +202,16 @@ void robot_config_receiver_handle(
 			return;
 		}
 		const uint32_t crc = robot_config_crc32(receiver->bytes,
-						       sizeof(receiver->bytes));
+						       receiver->config_size);
 		if (crc != receiver->config_crc32 || crc != message->config_crc32) {
 			make_response(message, response, ROBOT_CONFIG_REJECTED,
 				      ROBOT_CONFIG_STATUS_CRC_MISMATCH,
 				      receiver->expected_chunk);
 			return;
 		}
-		struct robot_runtime_config_v1 candidate;
-		memcpy(&candidate, receiver->bytes, sizeof(candidate));
-		if (!valid_runtime_config(&candidate)) {
+		struct robot_runtime_config_v2 candidate = {0};
+		memcpy(&candidate, receiver->bytes, receiver->config_size);
+		if (!valid_runtime_config(&candidate, receiver->config_size)) {
 			make_response(message, response, ROBOT_CONFIG_REJECTED,
 				      ROBOT_CONFIG_STATUS_INVALID_CONFIG,
 				      receiver->expected_chunk);

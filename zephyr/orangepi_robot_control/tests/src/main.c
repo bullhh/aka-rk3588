@@ -22,7 +22,10 @@ static bool fail_final_stop;
 static int wheel_fault;
 static int wheel_reads;
 static bool saw_wheel_motion;
+static int16_t max_right_request;
 static uint16_t wheel_positions[3];
+static int arm_feedback_error;
+static int arm_feedback_offset;
 
 int feetech_read_wheel_feedback(struct feetech_bus *bus, uint8_t index,
                                 int16_t *velocity, uint16_t *position)
@@ -99,6 +102,7 @@ int feetech_send_diff_drive(struct feetech_bus *bus, int16_t left,
 	++wheel_commands;
 	last_left = left;
 	last_right = right;
+	max_right_request = MAX(max_right_request, right);
 	saw_wheel_motion |= left != 0 || right != 0;
 	if (fail_final_stop && strcmp(label, "ROBOT_CI_COMPLETE_STOP") == 0) {
 		return -EIO;
@@ -125,7 +129,11 @@ int feetech_read_arm(struct feetech_bus *bus,
 		     uint8_t *gripper_status)
 {
 	zassert_equal(bus, &fake_bus);
+	if (arm_feedback_error != 0) {
+		return arm_feedback_error;
+	}
 	memcpy(positions, last_arm_pose, sizeof(last_arm_pose));
+	positions[1] = (uint16_t)((int)positions[1] + arm_feedback_offset);
 	*gripper_status = 0U;
 	return 0;
 }
@@ -138,7 +146,10 @@ static void reset_fakes(void)
     wheel_positions[0] = 4036; /* Exercise encoder wrap during forward motion. */
 	wheel_reads = 0;
 	saw_wheel_motion = false;
+	max_right_request = 0;
 	arm_commands = 0;
+	arm_feedback_error = 0;
+	arm_feedback_offset = 0;
 	fail_final_stop = false;
 	last_left = 0;
 	last_right = 0;
@@ -163,12 +174,78 @@ static struct perception_result_v2 visible_ball(uint16_t center_x,
 
 static void finish_wheel_checks(struct robot_controller *controller)
 {
-    for (int64_t now = 150; now <= 12000 && controller->state == ROBOT_STATE_CI_WHEELS;
+    const int64_t start = controller->wheel_deadline_ms - 2000;
+    for (int64_t now = start + 50;
+         now <= start + 12000 && controller->state == ROBOT_STATE_CI_WHEELS;
          now += 50) {
         int before = wheel_reads;
         robot_controller_arm_tick(controller, now);
         zassert_true(wheel_reads - before <= 1, "multiple UART reads in one tick");
     }
+}
+
+ZTEST(robot_control, test_ci_pick_park_keeps_wheel_motion_before_grab)
+{
+	struct robot_controller controller = {.bus = &fake_bus, .state = ROBOT_STATE_SEARCH_BALL};
+	const struct robot_config_message_v1 query = {
+		.magic = ROBOT_CONFIG_MESSAGE_MAGIC,
+		.version = ROBOT_CONFIG_MESSAGE_VERSION,
+		.type = ROBOT_CONTROL_FINISH, .session_id = 7U, .config_crc32 = 8U,
+	};
+	struct robot_config_message_v1 response;
+
+	reset_fakes();
+	controller.config.base = test_runtime_config();
+	controller.config.base.version = ROBOT_RUNTIME_CONFIG_VERSION_CI_PARK;
+	controller.config.base.motion_speed_level = 3U;
+	controller.config.base.ball_stable_frames = 1U;
+	struct perception_result_v2 ball = visible_ball(320U, controller.config.base.ball_target_size);
+	ball.flags |= PERCEPTION_ROBOT_CI_PICK_PARK;
+	robot_controller_process_perception(&controller, &ball, 0);
+	zassert_equal(controller.state, ROBOT_STATE_SEARCH_BALL);
+	zassert_equal(wheel_commands, 0);
+	ball.flags |= PERCEPTION_ROBOT_CI;
+	robot_controller_process_perception(&controller, &ball, 50);
+	zassert_equal(controller.state, ROBOT_STATE_CI_WHEELS);
+	finish_wheel_checks(&controller);
+	zassert_equal(controller.state, ROBOT_STATE_PICK_HOME);
+	zassert_equal(controller.ci_checks, ROBOT_CONTROL_CHECK_WHEEL_DIRECTIONS);
+	zassert_equal(max_right_request, 12);
+
+	const enum robot_state pick_states[] = {
+		ROBOT_STATE_PICK_HOME, ROBOT_STATE_PICK_PRE,
+		ROBOT_STATE_PICK_GRAB, ROBOT_STATE_PICK_CLOSE,
+	};
+	for (size_t step = 0; step < ARRAY_SIZE(pick_states); ++step) {
+		zassert_equal(controller.state, pick_states[step]);
+		robot_controller_arm_tick(&controller, controller.motion.started_ms +
+					  controller.motion.duration_ms);
+	}
+	zassert_equal(controller.state, ROBOT_STATE_PICK_VERIFY);
+	saw_wheel_motion = false;
+	robot_controller_arm_tick(&controller, 20000);
+	zassert_equal(controller.state, ROBOT_STATE_PICK_CLEAR);
+	robot_controller_arm_tick(&controller, controller.motion.started_ms +
+				  controller.motion.duration_ms);
+	zassert_equal(controller.state, ROBOT_STATE_CI_PARK);
+	const int64_t park_started = controller.motion.started_ms;
+	for (int elapsed = 2200; elapsed <= 2300; elapsed += 50) {
+		robot_controller_arm_tick(&controller, park_started + elapsed);
+	}
+	robot_controller_control_result(&controller, 7U, 8U, &query, &response);
+	zassert_equal(response.status, ROBOT_CONTROL_STATUS_PENDING);
+	robot_controller_arm_tick(&controller, park_started + 2350);
+	zassert_equal(controller.state, ROBOT_STATE_CI_WHEELS);
+	robot_controller_control_result(&controller, 7U, 8U, &query, &response);
+	zassert_equal(response.status, ROBOT_CONTROL_STATUS_PENDING);
+
+	finish_wheel_checks(&controller);
+	zassert_false(saw_wheel_motion);
+	zassert_equal(controller.completed_cycles, 0);
+	zassert_equal(controller.state, ROBOT_STATE_TEST_COMPLETE);
+	zassert_equal(controller.ci_checks, ROBOT_CONTROL_CHECKS_PICK_PARK);
+	robot_controller_control_result(&controller, 7U, 8U, &query, &response);
+	zassert_equal(response.status, ROBOT_CONFIG_STATUS_OK);
 }
 
 ZTEST(robot_control, test_wheels_require_all_feedback_and_final_stop)
@@ -181,7 +258,7 @@ ZTEST(robot_control, test_wheels_require_all_feedback_and_final_stop)
         };
         reset_fakes();
         wheel_fault = failure;
-        controller.config = test_runtime_config();
+        controller.config.base = test_runtime_config();
         robot_controller_arm_tick(&controller, 100);
         finish_wheel_checks(&controller);
         const bool should_pass = failure == 0 || failure == 5;
@@ -201,6 +278,65 @@ ZTEST(robot_control, test_wheels_require_all_feedback_and_final_stop)
     }
 }
 
+ZTEST(robot_control, test_ci_park_is_required_after_wheel_feedback)
+{
+	for (int scenario = 0; scenario < 3; ++scenario) {
+		struct robot_controller controller = {
+			.bus = &fake_bus, .state = ROBOT_STATE_PLACE_CLOSE,
+			.robot_ci_mode = true,
+			.motion = {.active = true, .duration_ms = 100U},
+		};
+		const struct robot_config_message_v1 query = {
+			.magic = ROBOT_CONFIG_MESSAGE_MAGIC,
+			.version = ROBOT_CONFIG_MESSAGE_VERSION,
+			.type = ROBOT_CONTROL_FINISH, .session_id = 7U, .config_crc32 = 8U,
+		};
+		struct robot_config_message_v1 response;
+
+		reset_fakes();
+		controller.config.base = test_runtime_config();
+		controller.config.base.version = ROBOT_RUNTIME_CONFIG_VERSION_CI_PARK;
+		controller.config.base.motion_speed_level = 3U;
+		controller.config.ci_park_pose[1] = 1500U;
+		for (size_t axis = 0; axis < FEETECH_ARM_COUNT - 1U; ++axis) {
+			controller.config.ci_park_tolerance[axis] = 300U;
+		}
+		robot_controller_arm_tick(&controller, 100);
+		finish_wheel_checks(&controller);
+		zassert_equal(controller.state, ROBOT_STATE_CI_PARK);
+		zassert_equal(max_right_request, 12);
+		zassert_equal(controller.ci_checks, ROBOT_CONTROL_CHECKS_REQUIRED);
+		zassert_equal(last_left, 0);
+		zassert_equal(last_right, 0);
+		robot_controller_control_result(&controller, 7U, 8U, &query, &response);
+		zassert_equal(response.status, ROBOT_CONTROL_STATUS_PENDING);
+
+		const int64_t started = controller.motion.started_ms;
+		robot_controller_arm_tick(&controller, started + 2200);
+		zassert_equal(last_arm_pose[1], 1500U);
+		zassert_equal(controller.ci_park_samples, 0U);
+		arm_feedback_error = scenario == 2 ? -EIO : 0;
+		arm_feedback_offset = 301;
+		robot_controller_arm_tick(&controller, started + 2250);
+		if (scenario == 0) {
+			arm_feedback_offset = 300;
+			robot_controller_arm_tick(&controller, started + 2300);
+			robot_controller_arm_tick(&controller, started + 2350);
+			zassert_equal(controller.state, ROBOT_STATE_CI_PARK);
+			robot_controller_arm_tick(&controller, started + 2400);
+			zassert_equal(controller.state, ROBOT_STATE_TEST_COMPLETE);
+			robot_controller_control_result(&controller, 7U, 8U, &query, &response);
+			zassert_equal(response.status, ROBOT_CONFIG_STATUS_OK);
+		} else {
+			robot_controller_arm_tick(&controller, started + 2500);
+			zassert_equal(controller.state, ROBOT_STATE_FAULT);
+			zassert_equal(controller.fault_code, scenario == 2 ? -EIO : -ETIMEDOUT);
+			robot_controller_control_result(&controller, 7U, 8U, &query, &response);
+			zassert_equal(response.status, ROBOT_CONTROL_STATUS_FAILED);
+		}
+	}
+}
+
 ZTEST(robot_control, test_ci_watchdog_failure_is_sticky)
 {
     struct robot_controller controller = {
@@ -208,7 +344,7 @@ ZTEST(robot_control, test_ci_watchdog_failure_is_sticky)
         .robot_ci_mode = true, .have_input = true, .last_input_ms = 100,
     };
     reset_fakes();
-    controller.config = test_runtime_config();
+    controller.config.base = test_runtime_config();
     zassert_true(robot_controller_input_timeout(&controller, 450));
     struct perception_result_v2 result = visible_ball(100, 50);
     robot_controller_process_perception(&controller, &result, 451);
@@ -227,7 +363,7 @@ ZTEST(robot_control, test_command_only_completion_is_not_hardware_acceptance)
         .motion = {.active = true, .duration_ms = 100U},
     };
     reset_fakes();
-    controller.config = test_runtime_config();
+    controller.config.base = test_runtime_config();
     robot_controller_arm_tick(&controller, 100);
     zassert_not_equal(controller.state, ROBOT_STATE_TEST_COMPLETE,
                      "stop writes alone cannot prove wheel feedback");
@@ -242,7 +378,7 @@ ZTEST(robot_control, test_failed_final_stop_cannot_publish_test_complete)
 		.motion = {.active = true, .duration_ms = 100U},
 	};
 	reset_fakes();
-	controller.config = test_runtime_config();
+	controller.config.base = test_runtime_config();
 	fail_final_stop = true;
 	robot_controller_arm_tick(&controller, 100);
 	zassert_equal(controller.state, ROBOT_STATE_FAULT);
@@ -262,7 +398,7 @@ ZTEST(robot_control, test_control_result_is_session_bound_idempotent_and_resetta
 	};
 	struct robot_config_message_v1 first, second;
 	reset_fakes();
-	controller.config = test_runtime_config();
+	controller.config.base = test_runtime_config();
 	robot_controller_control_result(&controller, 17, 123, &request, &first);
 	zassert_equal(first.status, ROBOT_CONTROL_STATUS_PENDING);
 	robot_controller_arm_tick(&controller, 100);
@@ -293,7 +429,7 @@ ZTEST(robot_control, test_perception_drives_chassis_without_arm_tick)
 		.state = ROBOT_STATE_SEARCH_BALL,
 		.last_ball_side = 1,
 	};
-	controller.config = test_runtime_config();
+	controller.config.base = test_runtime_config();
 	struct perception_result_v2 result = visible_ball(100U, 50U);
 
 	reset_fakes();
@@ -321,7 +457,7 @@ ZTEST(robot_control, test_arm_tick_only_advances_interpolation)
 			.active = true,
 		},
 	};
-	controller.config = test_runtime_config();
+	controller.config.base = test_runtime_config();
 	struct perception_result_v2 result = visible_ball(100U, 50U);
 
 	reset_fakes();
@@ -347,7 +483,7 @@ ZTEST(robot_control, test_input_timeout_stops_once_and_new_input_recovers)
 		.state = ROBOT_STATE_SEARCH_BALL,
 		.last_ball_side = 1,
 	};
-	controller.config = test_runtime_config();
+	controller.config.base = test_runtime_config();
 	struct perception_result_v2 result = visible_ball(320U, 50U);
 
 	reset_fakes();
@@ -380,7 +516,7 @@ ZTEST(robot_control, test_config_update_accepts_idle_bucket_search)
 		.stable_frames = 3U,
 		.have_input = true,
 	};
-	controller.config = test_runtime_config();
+	controller.config.base = test_runtime_config();
 
 	reset_fakes();
 	controller.motion.active = true;
@@ -433,7 +569,7 @@ ZTEST(robot_control, test_watchdog_is_resettable_and_one_shot)
 ZTEST(robot_control, test_config_receiver_acknowledges_every_chunk_and_applies)
 {
 	struct robot_runtime_config_v1 config = test_runtime_config();
-	struct robot_runtime_config_v1 output = {0};
+	struct robot_runtime_config_v2 output = {0};
 	struct robot_config_receiver receiver;
 	struct robot_config_message_v1 message = {
 		.magic = ROBOT_CONFIG_MESSAGE_MAGIC,
@@ -477,7 +613,7 @@ ZTEST(robot_control, test_config_receiver_acknowledges_every_chunk_and_applies)
 				     &applied);
 	zassert_equal(response.type, ROBOT_CONFIG_APPLIED);
 	zassert_true(applied);
-	zassert_mem_equal(&output, &config, sizeof(config));
+	zassert_mem_equal(&output.base, &config, sizeof(config));
 	zassert_true(receiver.receiving);
 	zassert_equal(receiver.applied_session_id, 0U);
 

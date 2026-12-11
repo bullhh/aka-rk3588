@@ -46,9 +46,7 @@
 	status = "disabled";
 };
 
-/* The fixed control workload needs no dynamic bulk RAM.  Keep Zephyr's own
- * page-frame ontology small; AxVisor still reserves a 128 MiB isolation slot.
- */
+/* Keep room for the controller, shell and virtual ITS tables. */
 &sram0 {
-	reg = <0x40000000 0x00080000>;
+	reg = <0x40000000 0x08000000>;
 };

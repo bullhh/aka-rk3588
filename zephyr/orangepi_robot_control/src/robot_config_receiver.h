@@ -14,9 +14,10 @@ extern "C" {
 #endif
 
 struct robot_config_receiver {
-	uint8_t bytes[sizeof(struct robot_runtime_config_v1)];
+	uint8_t bytes[sizeof(struct robot_runtime_config_v2)];
 	uint32_t session_id;
 	uint32_t config_crc32;
+	uint32_t config_size;
 	uint16_t chunk_count;
 	uint16_t expected_chunk;
 	uint32_t applied_session_id;
@@ -41,7 +42,7 @@ void robot_config_receiver_handle(
 	struct robot_config_receiver *receiver,
 	const struct robot_config_message_v1 *message,
 	struct robot_config_message_v1 *response,
-	struct robot_runtime_config_v1 *output,
+	struct robot_runtime_config_v2 *output,
 	bool *applied);
 
 /* Record a validated COMMIT only after the controller accepted the candidate.

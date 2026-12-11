@@ -10,6 +10,7 @@
 #define PERCEPTION_TARGET_VISIBLE (1U << 0)
 #define PERCEPTION_BUCKET_VISIBLE (1U << 1)
 #define PERCEPTION_ROBOT_CI (1U << 2)
+#define PERCEPTION_ROBOT_CI_PICK_PARK (1U << 3)
 
 #ifdef __cplusplus
 #define PERCEPTION_DEFAULT(value) = value

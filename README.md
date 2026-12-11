@@ -51,8 +51,10 @@ dual-runtime/
 ├── models/tennis.rknn
 ├── config/lekiwi_calibration.json
 ├── config/lekiwi_pick_config.txt
+├── config/lekiwi_pick_park_config.txt
 ├── run_dual_pick.sh
 ├── run_dual_pick_ci_once.sh
+├── run_dual_pick_demo_once.sh
 └── SHA256SUMS
 ```
 
@@ -88,7 +90,7 @@ IVC 接收结果并独占 UART6、底盘和机械臂。必须先用配套 TGOSKi
 ./run_dual_pick.sh
 ```
 
-脚本默认使用摄像头 0、`RKNN_CORE_MASK=0`，每帧向 `/dev/axivc` 发送结果；每 60 条结果打印
+脚本默认使用摄像头 0、`RKNN_CORE_MASK=0`，通过 IVSHMEM 发送每帧结果。每 60 条结果打印
 一次帧率和最新识别状态，默认关闭每秒流水线诊断心跳。它与已经运行的 Zephyr 控制客户机
 共同构成完整的找球、抓球、找桶和放球流程。
 
@@ -100,15 +102,12 @@ IVC 接收结果并独占 UART6、底盘和机械臂。必须先用配套 TGOSKi
 ./run_dual_pick_ci_once.sh --min-fps 28
 ```
 
-Linux+Zephyr 与 StarryOS+Zephyr 使用同一个感知程序和同一个启动入口。
-`run_dual_pick.sh` 会先检查 `/dev/axivc`：StarryOS 中该设备由内核直接提供，Linux 中如果
-设备不存在则验证运行包根目录中 `axvisor.ko` 的 `vermagic`，匹配后自动加载。启动成功后
-统一输出 `AXIVC_READY`；Linux 额外输出 `LINUX_AXIVC_READY`。
+Linux + Zephyr 与 StarryOS + Zephyr 使用同一个启动入口，并分别链接对应的 IVSHMEM 后端。
 
 每次启动时，感知客户机还会读取本机的 `config/lekiwi_calibration.json` 和
 `config/lekiwi_pick_config.txt`，把校准后的机械臂姿态和控制参数分成 9 条消息发送到
 同一个 `robot-ivc`。Zephyr 每收到一条即反向确认，全部校验并原子应用后才启动 HOME
-和视觉控制。成功标志为 `ROBOT_CONFIG_APPLIED` 与 `AXIVC_BIDIRECTIONAL_PASS`。感知
+和视觉控制。成功标志为 `ROBOT_CONFIG_APPLIED` 与 `IVSHMEM_BIDIRECTIONAL_PASS`。感知
 程序退出后，Zephyr 的输入看门狗会发出底盘停止命令；在允许重新配置的状态下，控制端
 可重新等待 publisher。FAULT 状态不提供通用自动恢复，具体边界见下述控制流程文档。
 
@@ -125,6 +124,14 @@ CI 脚本只检查感知客户机的两个 `STARRY_ROBOT_CI_PERF_WINDOW`、同�
 CI 已包含真实轮子位置与速度反馈；它不证明真实夹球、地面行驶、识别准确率或硬件急停。
 普通运行与 CI 的区别、失败判据及验证边界统一见
 [双客户机控制流程与 CI 完成协议](docs/dual-ci-control-result.md)。
+
+无参单轮演示使用 `./run_dual_pick_demo_once.sh`。它要求摄像头实际识别到网球，
+走完模拟抓放流程并检查停车和控制回执。帧率供观察。演示使用
+`config/lekiwi_pick_config.txt`，与持续运行和常规 CI 一致。
+
+Linux + Zephyr 短 CI 使用 `./run_dual_pick_ci_once.sh --pick-park --min-fps 28`。
+它读取 `config/lekiwi_pick_park_config.txt`，模拟夹取后收臂并确认三轮零速，
+控制回执预期为 `cycles=0 checks=126`。收臂前确认所用标定与板上机构一致。
 
 运行时默认每累计 60 条结果应看到：
 

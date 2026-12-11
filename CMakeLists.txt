@@ -99,25 +99,15 @@ set(PERCEPTION_SOURCES
     ${RKNPU2_SRC}
 )
 
-# AXIVC is shared by the StarryOS perception publisher and the Zephyr control
-# guest.  Keep the SDK in its own repository and compile its Linux/StarryOS
-# user library into tennis-perception instead of copying the transport code.
-set(IVC_SDK_DIR "" CACHE PATH "Path to the ivc-sdk checkout")
-if(NOT IVC_SDK_DIR AND DEFINED ENV{IVC_SDK_DIR})
-  set(IVC_SDK_DIR "$ENV{IVC_SDK_DIR}")
+set(TGOSKITS_ROOT "$ENV{TGOSKITS_ROOT}" CACHE PATH "TGOSKits source with the StarryOS IVSHMEM adapter")
+set(IVSHMEM_APP_DIR "${TGOSKITS_ROOT}/apps/starry/ivshmem/src")
+if(NOT EXISTS "${IVSHMEM_APP_DIR}/starry_ivshmem.c")
+  message(FATAL_ERROR "Set TGOSKITS_ROOT to the TGOSKits checkout providing IVSHMEM")
 endif()
-if(NOT IVC_SDK_DIR AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/../ivc-sdk")
-  set(IVC_SDK_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../ivc-sdk")
-endif()
-if(NOT EXISTS "${IVC_SDK_DIR}/src/axivc.c" OR
-   NOT EXISTS "${IVC_SDK_DIR}/include/axivc/axivc.h")
-  message(FATAL_ERROR
-    "ivc-sdk not found; set -DIVC_SDK_DIR=/path/to/ivc-sdk or place it next to aka-rk3588")
-endif()
-
-add_library(axivc_sdk STATIC "${IVC_SDK_DIR}/src/axivc.c")
-target_include_directories(axivc_sdk PUBLIC "${IVC_SDK_DIR}/include")
-set_target_properties(axivc_sdk PROPERTIES C_STANDARD 11 C_STANDARD_REQUIRED ON)
+add_library(robot_ivshmem STATIC "${IVSHMEM_APP_DIR}/starry_ivshmem.c")
+target_include_directories(robot_ivshmem PUBLIC
+  "${TGOSKITS_ROOT}/apps/common/ivshmem/include")
+set_target_properties(robot_ivshmem PROPERTIES C_STANDARD 11 C_STANDARD_REQUIRED ON)
 
 # ── Common 3rd paths ──────────────────────────────────────────────────────────
 set(RKNNRT_DIR         ${3RD}/rknpu2)
@@ -274,18 +264,15 @@ else()
   endforeach()
   add_custom_target(stub_libs ALL DEPENDS ${STUB_SO_LIST})
   add_dependencies(tennis stub_libs)
-  add_dependencies(tennis-perception stub_libs)
 
   target_link_options(tennis PRIVATE
       -Wl,--allow-shlib-undefined
       -Wl,--unresolved-symbols=ignore-all
       -L${CMAKE_CURRENT_BINARY_DIR}
   )
-  target_link_options(tennis-perception PRIVATE
-      -Wl,--allow-shlib-undefined
-      -Wl,--unresolved-symbols=ignore-all
-      -L${CMAKE_CURRENT_BINARY_DIR}
-  )
+  set(DUAL_RUNTIME_LIB_DIR "$ENV{DUAL_RUNTIME_LIB_DIR}" CACHE PATH
+      "Directory containing the target dual-guest runtime shared libraries")
+  target_link_options(tennis-perception PRIVATE -Wl,-rpath-link,${DUAL_RUNTIME_LIB_DIR})
 
   target_link_libraries(tennis
       imageutils fileutils imagedrawing
@@ -298,14 +285,14 @@ else()
   target_link_libraries(tennis-perception
       imageutils fileutils imagedrawing
       ${LIBRKNNRT}
-      -Wl,--no-as-needed
-      -luvc -lusb-1.0 -lturbojpeg
-      -Wl,--as-needed
+      "${DUAL_RUNTIME_LIB_DIR}/libuvc.so.0"
+      "${DUAL_RUNTIME_LIB_DIR}/libusb-1.0.so.0"
+      "${DUAL_RUNTIME_LIB_DIR}/libturbojpeg.so.0"
       -lpthread -ldl -lm
   )
 endif()
 
-target_link_libraries(tennis-perception axivc_sdk)
+target_link_libraries(tennis-perception robot_ivshmem)
 
 set(CMAKE_INSTALL_RPATH "$ORIGIN/../lib")
 install(TARGETS tennis DESTINATION bin)
@@ -327,12 +314,14 @@ install(FILES models/tennis.rknn
 install(FILES
     config/lekiwi_calibration.json
     config/lekiwi_pick_config.txt
+    config/lekiwi_pick_park_config.txt
     DESTINATION config
     COMPONENT dual-runtime
 )
 install(PROGRAMS
     run_dual_pick.sh
     run_dual_pick_ci_once.sh
+    run_dual_pick_demo_once.sh
     DESTINATION .
     COMPONENT dual-runtime
 )

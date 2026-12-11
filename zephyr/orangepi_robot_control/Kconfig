@@ -16,3 +16,10 @@ config ROBOT_CONTROL_ALIVE_LOG
 	help
 	  Print ZEPHYR_ROBOT_CONTROL_ALIVE every 10 seconds even when no IVC
 	  messages arrive. The combined message-count status is normally enough.
+
+config ROBOT_CONTROL_AUTOSTART
+	bool "Start robot control automatically at boot"
+	default n
+	help
+	  Use this for CI images that start the controller when the VM boots.
+	  Images using aka run leave this disabled.
