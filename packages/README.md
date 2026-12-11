@@ -12,7 +12,7 @@ tar -xJf aka-rk3588-single-aarch64-0.2.0.tar.xz
 cd aka
 sha256sum -c SHA256SUMS
 ```
-公共板端镜像见双机 Release。StarryOS 目录为 `/home/orangepi/robot_test/single` 和
+60 的验收目录为 `/home/orangepi/robot_test/single` 和
 `/home/orangepi/robot_test/dual`。两种短 CI 共用上一级
 `config/lekiwi_pick_park_config.txt`。独立解压的运行包可放在 `/opt/aka`，
 此时短 CI 读取包内 `config/lekiwi_pick_park_config.txt`。已有设备更新时保留本机标定和 Demo 抓放参数。
@@ -30,4 +30,4 @@ Demo 继续读取板卡的 `config/lekiwi_pick_config.txt`，预期 `[ROBOT_DEMO
 预期 `CI_PARK_PASS`、`WHEEL_STOP=PASS` 和 `[ROBOT_CI] RESULT=PASS`。
 配置和到位反馈指向本次所用车型，首次使用于其他机器人时用该机标定重新核对端点。
 
-单机镜像和启动位置见 [双客户机发布及共享镜像](https://github.com/bullhh/aka-rk3588/releases/tag/v0.2.0)。
+双客户机运行包见 [双客户机发布](https://github.com/bullhh/aka-rk3588/releases/tag/v0.2.0)。

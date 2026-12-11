@@ -57,7 +57,7 @@ Includes the perception program, RKNN/UVC/USB/JPEG/udev libraries, model, refere
 - Install inside the perception guest at `/opt/aka`. Preserve the robot's existing `config/` when upgrading.
 - Includes separate Demo, full CI and pickup-and-park launchers.
 - Requires the matching RK3588 system environment, UVC camera and Feetech USB controller (1a86:55d3).
-- The shared StarryOS guest disk and boot configuration are available in the companion [dual-guest release](https://github.com/{repo}/releases/tag/{quote(tag.removeprefix("single-"), safe='')}).
+- The companion [dual-guest runtime release](https://github.com/{repo}/releases/tag/{quote(tag.removeprefix("single-"), safe='')}) is available separately.
 - [Installation and usage]({instructions})
 
 Download `{path.name}` and `{path.name}.sha256`, then verify:
