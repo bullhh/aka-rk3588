@@ -23,5 +23,6 @@ int main(int argc, char** argv) {
         // A successful later stop must not erase a failed motion command.
         return base.commands_ok() ? 0 : 1;
     }
-    return base.verify_wheel_motion() ? 0 : 1;
+    const bool allow_stop_retry = std::strcmp(argv[2], "default-first-stop-late") != 0;
+    return base.verify_wheel_motion(nullptr, allow_stop_retry) ? 0 : 1;
 }

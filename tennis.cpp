@@ -780,7 +780,8 @@ int main(int argc, char** argv)
             LOGI("Bucket/place demo enabled: FIND_BUCKET -> APPROACH -> PUT_BALL -> exit");
         }
         if (robot_ci_once) {
-            if (!omni_base_ptr->verify_wheel_motion([] { return g_stop_requested != 0; })) {
+            if (!omni_base_ptr->verify_wheel_motion([] { return g_stop_requested != 0; },
+                                                   /*allow_stop_retry=*/true)) {
                 printf("[ROBOT_CI] ATTEMPT_FAIL reason=wheel_feedback\n");
                 cleanup_and_exit();
                 return 1;

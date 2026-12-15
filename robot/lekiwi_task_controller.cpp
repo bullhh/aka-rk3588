@@ -994,10 +994,12 @@ void LeKiwiArmController::reset() {
     active_ = false;
     done_ = false;
     failed_ = false;
+    park_after_pick_ = false;
     config_.load();
     gap_ticks_ = 0;
     step_initialized_ = false;
     step_hold_ticks_ = 0;
+    home_ready_samples_ = 0;
     current_x_ = config_.home_x;
     current_y_ = config_.home_y;
     pitch_ = config_.grab_id2_deg + config_.grab_id3_deg +
@@ -1048,6 +1050,7 @@ bool LeKiwiArmController::begin_pick(const LeKiwiPickConfig& config, bool park_a
     if (!config_.validate(validation_error)) {
         return fail("invalid pick config: " + validation_error);
     }
+    park_after_pick_ = park_after_pick;
     sequence_ = pick_sequence(config_, park_after_pick);
     active_ = true;
     return load_current_positions();
@@ -1391,22 +1394,71 @@ bool LeKiwiArmController::advance_step(const Step& step) {
         }
         if (!send_current_targets()) return false;
         float arm_error = 0.0f;
+        float max_arm_error = 0.0f;
         float gripper_error = 0.0f;
+        bool commands_reached = true;
         for (const auto& target : targets_) {
             auto current = observed_.find(target.first);
-            if (current == observed_.end()) continue;
+            auto command = commanded_.find(target.first);
+            if (current == observed_.end() || command == commanded_.end()) {
+                return fail("missing HOME feedback or command for " + target.first);
+            }
+            commands_reached = commands_reached &&
+                std::abs(target.second - command->second) <= 0.001f;
             float error = std::abs(target.second - current->second);
             if (target.first == "arm_gripper") gripper_error = error;
-            else arm_error += error;
+            else {
+                arm_error += error;
+                max_arm_error = std::max(max_arm_error, error);
+            }
         }
-        if (arm_error < 5.0f && gripper_error < 12.0f) {
+        bool reached = arm_error < 5.0f && gripper_error < 12.0f;
+        float cartesian_error_m = 0.0f;
+        if (park_after_pick_ && step.joint == "pick_home") {
+            float measured_x = 0.0f;
+            float measured_y = 0.0f;
+            forward_kinematics(observed_.at("arm_shoulder_lift"),
+                               observed_.at("arm_elbow_flex"), measured_x, measured_y);
+            const float dx = step.a - measured_x;
+            const float dy = step.b - measured_y;
+            cartesian_error_m = std::sqrt(dx * dx + dy * dy);
+            // Allow independent feedback errors inside the regular 5 degree
+            // joint tolerance, while requiring the arm to be retracted before
+            // enabling the next step's shoulder pan.
+            if (commands_reached && max_arm_error < 5.0f &&
+                gripper_error < 12.0f && cartesian_error_m <= 0.015f) {
+                ++home_ready_samples_;
+            } else {
+                home_ready_samples_ = 0;
+            }
+            reached = home_ready_samples_ >= 3;
+            if (reached) {
+                printf("[ROBOT_CI] PICK_HOME=PASS samples=%d max_joint_error_deg=%.2f "
+                       "sum_joint_error_deg=%.2f gripper_error_deg=%.2f position_error_mm=%.1f\n",
+                       home_ready_samples_, max_arm_error, arm_error, gripper_error,
+                       cartesian_error_m * 1000.0f);
+            }
+        }
+        if (reached) {
             current_x_ = step.a;
             current_y_ = step.b;
             return true;
         }
         if (step_hold_ticks_ >= 400) {
-            return fail("return to HOME timed out, arm error=" + std::to_string(arm_error) +
-                        ", gripper error=" + std::to_string(gripper_error));
+            std::ostringstream error;
+            error << "return to HOME timed out, stage=" << step.joint
+                  << ", arm error=" << arm_error << ", gripper error=" << gripper_error;
+            if (park_after_pick_) {
+                error << ", position_error_mm=" << cartesian_error_m * 1000.0f
+                      << ", commands_reached=" << commands_reached
+                      << ", samples=" << home_ready_samples_;
+            }
+            error << ", residuals_deg=";
+            for (const auto& target : targets_) {
+                error << ' ' << target.first << '='
+                      << target.second - observed_.at(target.first);
+            }
+            return fail(error.str());
         }
         return false;
     }
@@ -1619,7 +1671,7 @@ bool LeKiwiArmController::advance_step(const Step& step) {
     const bool still_progressing =
         step_hold_ticks_ - step_last_progress_tick_ < 40;
     if (!reached && step_hold_ticks_ >= timeout_ticks && !still_progressing) {
-        if (step.kind == Kind::MOVE_TO && step.joint == "clear") {
+        if (step.kind == Kind::MOVE_TO && step.joint == "clear" && !park_after_pick_) {
             // A failed clear is a failed pick, not a fatal controller error.
             // Keep the base stopped, release any possible load at the current
             // low-speed arm pose, then return HOME. The normal post-pick

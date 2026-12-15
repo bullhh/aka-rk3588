@@ -213,9 +213,11 @@ private:
     bool active_ = false;
     bool done_ = false;
     bool failed_ = false;
+    bool park_after_pick_ = false;
     int gap_ticks_ = 0;
     bool step_initialized_ = false;
     int step_hold_ticks_ = 0;
+    int home_ready_samples_ = 0;
 
     float current_x_ = 0.0989f;
     float current_y_ = 0.125f;

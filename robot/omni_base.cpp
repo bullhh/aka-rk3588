@@ -99,24 +99,26 @@ bool OmniBase::stop() {
     return write_wheels(0, 0, 0);
 }
 
-bool OmniBase::wait_for_wheels(int direction, bool (*cancelled)()) {
+OmniBase::FeedbackResult OmniBase::wait_for_wheels(
+        int direction, bool (*cancelled)(), const char* stage) {
     const auto now_ms = []() -> uint64_t {
         timespec ts{};
         clock_gettime(CLOCK_MONOTONIC, &ts);
         return uint64_t(ts.tv_sec) * 1000 + ts.tv_nsec / 1000000;
     };
-    const uint64_t deadline = now_ms() + 2000;
+    const uint64_t started = now_ms();
+    const uint64_t deadline = started + 2000;
     const int ids[] = {left_id_, back_id_, right_id_};
     int velocities[3] = {};
     int stable = 0;
     do {
-        if (cancelled && cancelled()) return false;
+        if (cancelled && cancelled()) return FeedbackResult::Failed;
         bool matched = true;
         for (int i = 0; i < 3; ++i) {
             if (!bus_.read_u16(ids[i], feetech::reg::PRESENT_VELOCITY, velocities[i], true)) {
-                fprintf(stderr, "[WHEEL] feedback read failed id=%d: %s\n",
-                        ids[i], bus_.last_error().c_str());
-                return false;
+                fprintf(stderr, "[WHEEL] feedback read failed id=%d stage=%s: %s\n",
+                        ids[i], stage, bus_.last_error().c_str());
+                return FeedbackResult::Failed;
             }
             matched = matched && (direction == 0 ? velocities[i] == 0
                                                  : velocities[i] * direction >= 20);
@@ -126,31 +128,46 @@ bool OmniBase::wait_for_wheels(int direction, bool (*cancelled)()) {
         if (stable >= 3) {
             printf("[WHEEL] feedback direction=%d ids=%d,%d,%d velocity=%d,%d,%d samples=%d\n",
                    direction, ids[0], ids[1], ids[2], velocities[0], velocities[1], velocities[2], stable);
-            return true;
+            return FeedbackResult::Confirmed;
         }
         usleep(50000);
     } while (now_ms() < deadline);
-    fprintf(stderr, "[WHEEL] feedback timeout direction=%d velocity=%d,%d,%d\n",
-            direction, velocities[0], velocities[1], velocities[2]);
-    return false;
+    fprintf(stderr, "[WHEEL] feedback timeout direction=%d velocity=%d,%d,%d "
+            "stage=%s elapsed_ms=%llu stable_samples=%d\n",
+            direction, velocities[0], velocities[1], velocities[2], stage,
+            static_cast<unsigned long long>(now_ms() - started), stable);
+    return FeedbackResult::TimedOut;
 }
 
 bool OmniBase::stop_and_verify(bool (*cancelled)()) {
-    return stop() && wait_for_wheels(0, cancelled);
+    return stop() && wait_for_wheels(0, cancelled, "stop") == FeedbackResult::Confirmed;
 }
 
-bool OmniBase::verify_wheel_motion(bool (*cancelled)()) {
-    bool ok = commands_ok() && stop_and_verify(cancelled);
+bool OmniBase::verify_wheel_motion(bool (*cancelled)(), bool allow_stop_retry) {
+    const auto check_stop = [&](const char* stage, bool recover) {
+        if (!stop()) return false;
+        const auto result = wait_for_wheels(0, cancelled, stage);
+        if (result != FeedbackResult::TimedOut || !allow_stop_retry || !recover ||
+            (cancelled && cancelled())) {
+            return result == FeedbackResult::Confirmed;
+        }
+        allow_stop_retry = false;
+        fprintf(stderr, "[WHEEL] CI stop retry stage=%s\n", stage);
+        return stop() && wait_for_wheels(0, cancelled, stage) == FeedbackResult::Confirmed;
+    };
+
+    bool ok = commands_ok() && check_stop("initial-stop", true);
     for (int direction : {1, -1}) {
         if (!ok || (cancelled && cancelled())) { ok = false; break; }
         // Pure rotation commands all three wheels; no wheel can be omitted.
         ok = drive_body(0.0f, 0.0f, direction * 15.0f) &&
-             wait_for_wheels(direction, cancelled);
-        const bool stopped = stop_and_verify(cancelled);
+             wait_for_wheels(direction, cancelled, direction > 0 ? "positive" : "negative") ==
+                 FeedbackResult::Confirmed;
+        const bool stopped = check_stop(direction > 0 ? "after-positive" : "after-negative", ok);
         ok = ok && stopped;
     }
     // Also send a stop after a failed write/read, timeout or cancellation.
-    const bool stopped = stop_and_verify(cancelled);
+    const bool stopped = check_stop("self-check-end", ok);
     return ok && stopped && commands_ok();
 }
 

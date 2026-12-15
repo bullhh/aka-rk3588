@@ -13,7 +13,7 @@ public:
     bool drive_body(float x_mps, float y_mps, float theta_degps);
     bool stop();
     // Bounded feedback checks for a chassis raised off the ground.
-    bool verify_wheel_motion(bool (*cancelled)() = nullptr);
+    bool verify_wheel_motion(bool (*cancelled)() = nullptr, bool allow_stop_retry = false);
     bool stop_and_verify(bool (*cancelled)() = nullptr);
     bool commands_ok() const { return command_error_.empty(); }
     const std::string& command_error() const { return command_error_; }
@@ -35,7 +35,8 @@ private:
     };
 
     bool write_wheels(int left_raw, int back_raw, int right_raw);
-    bool wait_for_wheels(int direction, bool (*cancelled)());
+    enum class FeedbackResult { Confirmed, TimedOut, Failed };
+    FeedbackResult wait_for_wheels(int direction, bool (*cancelled)(), const char* stage);
     static int degps_to_raw(float degps);
     SpeedLevel speed_level(int level) const;
 
